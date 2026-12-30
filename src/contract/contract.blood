@@ -200,6 +200,9 @@ pub struct Job {
     servers: Vec<contract.Server> = []
     /// Project skills are listed only for a trusted project.
     skills: Vec<contract.Skill> = []
+    /// Names of the skills switched off in Tarocco: the Claude CLI, which finds skills itself, is
+    /// told not to run them.
+    skills_off: Vec<str> = []
 }
 
 /// Window to engine.

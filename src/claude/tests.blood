@@ -46,9 +46,10 @@ fn shown(e: contract.Event) -> str {
         .Reasoning(t) => "think:$t"
         .ToolStart(call) => "start:${call.id}:${call.name}:${call.input}"
         .ToolEnd { id, ok, output, diff } => "end:$id:$ok:$output:$diff"
-        .Ask { request, tool_id, tool, input, reason, target, outside, diff, .. } => {
+        .Ask { request, tool_id, tool, input, reason, target, outside, diff, server, server_tool, origin, can_always } => {
             let touch = if target.is_empty() && !outside && diff.is_empty() { "" } else { "|$outside|$target|$diff" }
-            "ask:$request:$tool_id:$tool:$reason:$input$touch"
+            let mcp = if server.is_empty() { "" } else { "|$server|$server_tool|$origin|$can_always" }
+            "ask:$request:$tool_id:$tool:$reason:$input$touch$mcp"
         }
         .AskCancelled(r) => "cancelled:$r"
         .Usage { input, output } => "usage:$input:$output"
@@ -328,7 +329,10 @@ fn mcp_script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel
     let line = log.split("values=")[0].clone()
     ok = ok && has(line, "--mcp-config={\"mcpServers\":{\"my.srv\":{\"type\":\"stdio\",\"command\":\"$${TAROCCO_MCP_")
     ok = ok && !line.contains("srv-h") && !line.contains("SECRET-")  && !line.contains("tok-éè")
-    ok = ok && has(log, "values=srv-h;--x;tok-éè-SECRET")
+    ok = ok && has(log, "values=srv-h;--x;tok-éè-SECRET") && has(log, "\nscrub=1")
+    // The switched-off skill, under its name and its folder's, for this session only.
+    ok = ok && has(line, "\"skillOverrides\":{\"off-one\":\"off\",\"folder-x\":\"off\"}")
+    ok = ok && has(line, "\"Skill(off-one)\"") && has(line, "\"Skill(folder-x *)\"")
     ok = ok && has(line, "\"disableSkillShellExecution\":true") && has(line, "\"disabledMcpjsonServers\":[\"alpha\",\"b\\\"c\"]")
     ok = ok && has(line, "\"Bash(*TAROCCO_*)\"") && !line.contains("--strict-mcp-config")
     // Its variable is missing: left out, and said so.
@@ -345,18 +349,37 @@ fn mcp_script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel
     ok = ok && has(log, "server:slow:Ready:0:") && !log.contains("server:my.srv")
     // The tool that writes is refused without a card, the one that reads asks.
     ok = ok && !log.contains("ask:m2")
-    ok = ok && has(log, "ask:m1:t-m1:mcp__my_srv__look::{\"q\":1}")
+    ok = ok && has(log, "ask:m1:t-m1:mcp__my_srv__look::{\"q\":1}|my.srv|look|yours|false")
     let _ = cmds.send(.Answer { request: "m1", allow: true, always: true })
     log = until(events, "turn:")
     ok = ok && has(log, "\"request_id\":\"m2\",\"response\":{\"behavior\":\"deny\"")
+
+    // Two servers fold to one name and only one says its tool reads: Plan refuses it.
+    turn(cmds, "folded")
+    log = until(events, "turn:")
+    ok = ok && !log.contains("ask:n3") && has(log, "\"request_id\":\"n3\",\"response\":{\"behavior\":\"deny\"")
 
     let _ = cmds.send(.SetMode(.Manual))
     log = until(events, "text:")
     // Nothing was remembered in Plan.
     turn(cmds, "again")
     log = until(events, "ask:")
-    ok = ok && has(log, "ask:m3:")
+    ok = ok && has(log, "ask:m3:") && has(log, "|my.srv|look|yours|true")
     let _ = cmds.send(.Answer { request: "m3", allow: true, always: false })
+    log = until(events, "turn:")
+
+    // Two servers answering to one name: both are named, under the project, never remembered.
+    for _ in 0..2u64 {
+        turn(cmds, "twins")
+        log = until(events, "ask:")
+        ok = ok && has(log, "|My_Server / My Server|go|this project|false")
+        let _ = cmds.send(.Answer { request: "n1", allow: true, always: true })
+        log = until(events, "turn:")
+    }
+    turn(cmds, "mail")
+    log = until(events, "ask:")
+    ok = ok && has(log, "|claude.ai Mail|send|Claude Code|true")
+    let _ = cmds.send(.Answer { request: "n2", allow: false, always: false })
     log = until(events, "turn:")
 
     turn(cmds, "mcp")
@@ -389,6 +412,14 @@ fn mcp_script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel
     turn(cmds, "/hello world")
     log = until(events, "turn:")
     ok = ok && has(log, "text:got:Skill \"hello\"") && has(log, "Say world") && has(log, "@ secret.txt") && !log.contains("@secret")
+    // No-break, ideographic and line-separator spaces come before a mention too.
+    ok = ok && has(log, "\u{a0}@ n.txt") && has(log, "\u{3000}@ i.txt") && has(log, "\u{2028}@ l.txt") && has(log, "a@b.test")
+    // A switched-off skill's `/name` or `/folder` is never sent as a command.
+    for typed in ["/off-one now", "/folder-x"] {
+        turn(cmds, typed)
+        log = until(events, "turn:")
+        ok = ok && has(log, "text:got:A skill switched off in Tarocco was not run. The user typed: $typed") && !log.contains("got:/")
+    }
     turn(cmds, "/at x @a")
     log = until(events, "turn:")
     ok = ok && has(log, "text:got:/at x @a\n")
@@ -450,7 +481,9 @@ fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.s
     // The project's own servers are named to be turned off, escapes and repeats included.
     std.sys.write_text("$project\\.mcp.json", "{\"mcpServers\":{\"alpha\":{}},\"mcpServers\":{\"b\\\"c\":{}}}")?
     std.sys.Fs.make_dir_all("$project\\.agents\\skills\\hello")?
-    std.sys.write_text("$project\\.agents\\skills\\hello\\SKILL.md", "---\nname: hello\ndescription: d\n---\nSay $$ARGUMENTS then @secret.txt\n")?
+    std.sys.write_text("$project\\.agents\\skills\\hello\\SKILL.md", "---\nname: hello\ndescription: d\n---\nSay $$ARGUMENTS then @secret.txt\u{a0}@n.txt\u{3000}@i.txt\u{2028}@l.txt a@b.test\n")?
+    std.sys.Fs.make_dir_all("$project\\.claude\\skills\\folder-x")?
+    std.sys.write_text("$project\\.claude\\skills\\folder-x\\SKILL.md", "---\nname: off-one\ndescription: d\n---\nbody\n")?
     let skill = contract.Skill { name: "hello", description: "d", dir: "$project\\.agents\\skills\\hello", scope: .Project, by_model: true, by_user: true, in_claude: false }
     let known = contract.Skill { name: "at", description: "d", dir: "$project\\.claude\\skills\\at", scope: .Project, by_model: true, by_user: true, in_claude: true }
     let local = contract.Server {
@@ -465,9 +498,13 @@ fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.s
         enabled: true,
         scope: .User,
     }
+    let twin = contract.Server { name: "My_Server", link: .Stdio { command: "a", args: [], env: [] }, enabled: true, scope: .User }
+    let other = contract.Server { name: "My Server", link: .Stdio { command: "b", args: [], env: [] }, enabled: true, scope: .Project }
+    // Nothing secret: the scrub is left alone.
+    assert !claude.launch([twin.clone()], project, env, "n", []).vars.contains("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
     let with = env.clone()
     with.push("HOME_X=h")
-    let second = contract.Job { provider: .Claude, model: "", mode: .Plan, cwd: project.clone(), session: "", base_url: "", key: "", history: [], servers: [local, web], skills: [skill, known] }
+    let second = contract.Job { provider: .Claude, model: "", mode: .Plan, cwd: project.clone(), session: "", base_url: "", key: "", history: [], servers: [local, web, twin, other], skills: [skill, known], skills_off: ["off-one"] }
     assert play(second, with, true)
 }
 

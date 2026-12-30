@@ -180,14 +180,16 @@ priv fn secret(part: str) -> bool {
     match part {
         ".ssh" | ".aws" | ".azure" | ".gnupg" | ".kube" | "appdata" => true
         ".credentials.json" | ".claude.json" | ".git-credentials" | ".netrc" | ".npmrc" => true
-        _ => false
+        "id_rsa" | "id_ed25519" | "id_ecdsa" => true
+        // Private keys and certificate bundles, wherever they are.
+        _ => part.ends_with(".pem") || part.ends_with(".key") || part.ends_with(".pfx") || part.ends_with(".p12") || part.ends_with(".ppk")
     }
 }
 
 /// Parts of a path that are never touched without asking.
 priv fn guarded(rel: str, writing: bool) -> bool {
     for part in low(rel).replace("\\", "/").split("/") {
-        if part == ".git" || part.starts_with(".env") || secret(part.clone()) || (writing && part == ".claude") { return true }
+        if part == ".git" || part.starts_with(".env") || secret(part.clone()) || (writing && (part == ".claude" || part == ".agents")) { return true }
     }
     false
 }

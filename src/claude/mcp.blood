@@ -50,8 +50,8 @@ fn entry(mut out: claude.Launch, nonce: str, link: contract.Link) -> str {
 }
 
 /// `list` is `Job.servers`: what the user added or approved. `nonce` is fresh random text, "" when
-/// there is none.
-pub fn launch(list: Vec<contract.Server>, cwd: str, env: Vec<str>, nonce: str) -> claude.Launch needs { std.sys.Fs } {
+/// there is none. `off` are the names of the skills switched off.
+pub fn launch(list: Vec<contract.Server>, cwd: str, env: Vec<str>, nonce: str, off: Vec<str>) -> claude.Launch needs { std.sys.Fs } {
     let out = claude.Launch { args: [], vars: [], secrets: [], failed: [] }
     let entries: Vec<str> = []
     for server in list {
@@ -83,10 +83,28 @@ pub fn launch(list: Vec<contract.Server>, cwd: str, env: Vec<str>, nonce: str) -
     // A skill's inline shell would run without a card.
     let settings = "{\"disableSkillShellExecution\":true,\"disabledMcpjsonServers\":[${std.text.join(names, ",")}]"
     // A command must not read the values back out of the environment.
-    if !out.vars.is_empty() { settings.push(",\"permissions\":{\"deny\":[\"Bash(*TAROCCO_*)\",\"PowerShell(*TAROCCO_*)\"]}") }
+    let deny: Vec<str> = []
+    if !out.vars.is_empty() {
+        deny.push("\"Bash(*TAROCCO_*)\"")
+        deny.push("\"PowerShell(*TAROCCO_*)\"")
+    }
+    // A switched-off skill: hidden from the model and from `/name` for this session.
+    if !off.is_empty() {
+        let hidden: Vec<str> = []
+        for name in off {
+            hidden.push("${std.json.encode(name.clone())}:\"off\"")
+            deny.push(std.json.encode("Skill($name)"))
+            deny.push(std.json.encode("Skill($name *)"))
+        }
+        settings.push(",\"skillOverrides\":{${std.text.join(hidden, ",")}}")
+    }
+    if !deny.is_empty() { settings.push(",\"permissions\":{\"deny\":[${std.text.join(deny, ",")}]}") }
     settings.push("}")
     out.args.push("--settings")
     out.args.push(settings)
+    // The CLI's documented scrub: variables that look like credentials, ours by their `_SECRET`
+    // name, do not reach its shell, its hooks or what its MCP servers inherit.
+    if !out.secrets.is_empty() { out.vars.push("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1") }
     out
 }
 

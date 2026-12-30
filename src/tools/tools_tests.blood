@@ -111,7 +111,7 @@ test "verdict table" {
                 let other: tools.Verdict = if mode == .Plan { .Deny } else { .Ask }
                 std.test.assert_eq("$name in", verdict_of(name, "a.txt", p, mode), inside)
                 std.test.assert_eq("$name out", verdict_of(name, "..\\z", p, mode), other)
-                for guarded_path in [".env", ".git/hooks/pre-commit", ".claude/settings.json"] {
+                for guarded_path in [".env", ".git/hooks/pre-commit", ".claude/settings.json", ".agents/skills/x/SKILL.md"] {
                     std.test.assert_eq("$name $guarded_path", verdict_of(name, guarded_path, p, mode), other)
                 }
             }
@@ -697,6 +697,17 @@ test "empty arguments, and credential folders of a project as wide as home" {
         }
         assert verdict_of("read", ".claude/settings.json", p, .Manual) == .Allow
         assert verdict_of("read", "src/ssh.rs", p, .Manual) == .Allow
+        // Private keys wherever they are: asked for every time, and a search does not open them.
+        for path in ["certs/server.pem", "a.KEY", "x.pfx", "y.p12", "z.ppk", "deep/id_rsa", "id_ed25519", "id_ecdsa"] {
+            std.test.assert_eq(path, verdict_of("read", path, p, .AcceptEdits), Verdict.Ask)
+        }
+        for path in ["id_rsa.pub", "keys.rs", "pem.md"] {
+            std.test.assert_eq(path, verdict_of("read", path, p, .AcceptEdits), Verdict.Allow)
+        }
+        put("$p\\certs\\server.pem", "needle")?
+        put("$p\\id_ed25519", "needle")?
+        put("$p\\plain.txt", "needle")?
+        assert plain("grep", "{\"pattern\":\"needle\"}", p).output == "plain.txt:1: needle\n"
     }
 }
 

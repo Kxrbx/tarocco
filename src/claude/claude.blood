@@ -21,6 +21,18 @@ pub fn engine(job: contract.Job, env: Vec<str>, cmds: std.sync.Channel<contract.
     let st = claude.new_state(job.cwd, job.session, job.model, job.mode)
     st.servers = job.servers.clone()
     st.skills = job.skills.clone()
+    if !job.skills_off.is_empty() {
+        // The CLI also runs a skill by its folder's name; an enabled skill's name is left alone.
+        let taken: Vec<str> = [k.name.clone() for k in job.skills]
+        for name in job.skills_off { if !taken.contains(name) { st.off_names.push(name.clone()) } }
+        for k in skills.find(job.cwd, servers.env_get(env, "USERPROFILE"), true) {
+            if !job.skills_off.contains(k.name) { continue }
+            let parts = k.dir.split("\\")
+            let folder = parts[parts.len() - 1].clone()
+            if !taken.contains(folder) && !st.off_names.contains(folder) { st.off_names.push(folder) }
+            st.off.push(k.clone())
+        }
+    }
     while !st.quit {
         let next = try cmds.recv()
         let .Ok(cmd) = move next else { break }
@@ -85,7 +97,8 @@ fn command_line(exe: str, env: Vec<str>, st: claude.State, launch: claude.Launch
         std.sys.arg(mut cmd, st.session)
     }
     std.sys.in_dir(mut cmd, st.cwd)
-    let child = env.clone()
+    // With secrets the launch sets the scrub: an inherited value must not stand next to it.
+    let child: Vec<str> = [e.clone() for e in env if launch.secrets.is_empty() || !std.text.lower(e).starts_with("claude_code_subprocess_env_scrub=")]
     for line in launch.vars { child.push(line.clone()) }
     cmd.env = .Some(move child)
     cmd
@@ -116,7 +129,7 @@ fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Co
         claude.end_turn(mut st, "Claude Code (claude.exe) not found. Install it and try again")
         return
     }
-    let launch = claude.launch(st.servers, st.cwd, env, nonce())
+    let launch = claude.launch(st.servers, st.cwd, env, nonce(), st.off_names)
     st.secrets = launch.secrets.clone()
     for server in launch.failed { claude.report(mut st, server.name, .Failed, 0, server.value) }
     let cmd = command_line(exe, env, st, launch)

@@ -69,6 +69,8 @@ test "fingerprint: folder, name and definition count, case and trailing slash do
     let base = servers.stdio("s", "node", ["a"], [])
     let print = servers.fingerprint("C:\\Proj", base)
     assert print == servers.fingerprint("c:\\proj\\", base)
+    // What the first version stored: its card masked and cut values, so it is asked again.
+    assert print != "zl4oupFYnfxTxr8GjDaweziIu8PVsju4DUiGRAJldbw"
     assert print != servers.fingerprint("C:\\Other", base)
     assert print != servers.fingerprint("C:\\Proj", servers.stdio("other", "node", ["a"], []))
     assert print != servers.fingerprint("C:\\Proj", servers.stdio("s", "node", ["a", "b"], []))
@@ -142,8 +144,8 @@ test "hub: a stdio server lists its tools, Plan hides writes, a call comes back"
             enabled: true,
             scope: .User,
         }
-        let hub = servers.open([srv], root, [])
-        let evs = servers.events(mut hub)
+        let hub = servers.open([srv], root, []) { false }
+        let evs = servers.events(mut hub) { false }
         assert evs.len() == 1
         match evs[0] {
             .Server { name, state, tools, error } => {
@@ -153,6 +155,9 @@ test "hub: a stdio server lists its tools, Plan hides writes, a call comes back"
         }
         assert servers.owns(hub, "mcp__my_srv__echo") && servers.owns(hub, "mcp__my_srv__write_thing")
         assert !servers.owns(hub, "read")
+        // The permission card gets the real names, not the folded one.
+        assert servers.about(hub, "mcp__my_srv__write_thing") is .Some(a) && a.0 == "my.srv" && a.1 == "write_thing" && a.2 == .User
+        assert servers.about(hub, "mcp__nope__x") is .None
         assert servers.read_only(hub, "mcp__my_srv__echo") && !servers.read_only(hub, "mcp__my_srv__write_thing")
         let manual = servers.specs(hub, .Manual)
         assert manual.contains("mcp__my_srv__echo") && manual.contains("mcp__my_srv__write_thing")
@@ -225,8 +230,8 @@ test "hub: an HTTP server answers over streamable HTTP" {
         scope {
             let task = fork { try { servers.serve_mcp_http(listener)? } catch { _ => {} } }
             let srv = contract.Server { name: "web", link: .Http { url: "http://127.0.0.1:$port/mcp", headers: [] }, enabled: true, scope: .User }
-            let live = servers.open([srv], "", [])
-            let evs = servers.events(mut live)
+            let live = servers.open([srv], "", []) { false }
+            let evs = servers.events(mut live) { false }
             assert evs.len() == 1
             assert servers.owns(live, "mcp__web__look")
             assert servers.read_only(live, "mcp__web__look")
@@ -235,5 +240,40 @@ test "hub: an HTTP server answers over streamable HTTP" {
             servers.close(move live)
             std.tasks.Task.cancel(move task)
         }
+    }
+}
+
+priv fn silent(name: str) -> contract.Server { servers.stdio(name, "ping.exe", ["-n", "60", "127.0.0.1"], []) }
+
+test "hub: silent servers share one start deadline" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let limits = Limits { start_ms: 2_000, grace_ms: 1_000 }
+        let started = std.sys.Clock.now()
+        let hub = servers.open_with([silent("a"), silent("b"), silent("c")], "", [], limits) { false }
+        let ms = (std.sys.Clock.now() - started) / 1_000_000
+        // 2 s for the first, then 1 s of grace for each of the others; not twice that per server.
+        assert ms >= 2_000 && ms < 5_500
+        let evs = servers.events(mut hub) { false }
+        assert evs.len() == 3
+        for e in evs { assert e is .Server { state, error, .. } && state is .Failed && error.contains("did not answer") }
+        servers.close(move hub)
+    }
+}
+
+test "hub: Stop ends a start at once, with its processes" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let started = std.sys.Clock.now()
+        let polls: u64 = 0
+        // A few hundred milliseconds of waiting, then the user presses Stop.
+        let hub = servers.open([silent("a"), silent("b")], "", []) {
+            polls += 1
+            polls > 20
+        }
+        let evs = servers.events(mut hub) { false }
+        assert (std.sys.Clock.now() - started) / 1_000_000 < 5_000
+        assert evs.len() == 2
+        for e in evs { assert e is .Server { state, error, .. } && state is .Stopped && error == "" }
+        assert hub.conns[0].child.is_empty() && hub.conns[1].child.is_empty()
+        servers.close(move hub)
     }
 }

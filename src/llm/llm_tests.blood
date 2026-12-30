@@ -520,7 +520,7 @@ test "engine: a new engine never reuses the id of a card" {
 // ---- MCP servers and skills ----
 
 test "skills: /name becomes instructions and the skill tool reads files" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.with_prefix("llm_skills")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
@@ -540,6 +540,20 @@ test "skills: /name becomes instructions and the skill tool reads files" {
         assert one.ok && one.output == "extra body"
         let outside = run_skill(list.clone(), r#"{"name":"review","file":"../secret.txt"}"#)
         assert !outside.ok
+        // Guarded files stay unread, by their own name or through a link inside the folder.
+        std.sys.write_text("$dir\\.env", "KEY=hidden-value")?
+        std.sys.write_text("$dir\\.credentials.json", "hidden-value")?
+        std.sys.write_text("$dir\\server.pem", "hidden-value")?
+        let link = std.sys.command("cmd.exe")
+        for a in ["/d", "/c", "mklink", "$dir\\notes.md", "$dir\\.env"] { std.sys.arg(mut link, a) }
+        // File links need developer mode; without it only the written names are checked.
+        let linked = try { std.sys.Process.run(link)?; true } catch { _ => false }
+        for name in [".env", ".ENV", "./.env", ".credentials.json", "server.pem", "notes.md"] {
+            if name == "notes.md" && !linked { continue }
+            let got = run_skill(list.clone(), "{\"name\":\"review\",\"file\":\"$name\"}")
+            assert !got.ok && !got.output.contains("hidden-value")
+        }
+        assert run_skill(list.clone(), r#"{"name":"review","file":".env"}"#).output.contains("Refused: protected")
         assert !run_skill(list.clone(), r#"{"name":"nope"}"#).ok
         assert !run_skill(list.clone(), "not json").ok
         let hidden = contract.Skill { name: "review", description: "Checks code", dir: dir.clone(), scope: .User, by_model: false, by_user: true, in_claude: false }
@@ -622,8 +636,8 @@ test "engine: an MCP tool asks, runs and returns, with skills in the prompt" {
                     .Text(t) => log.push("[text:$t]")
                     .ToolStart(call) => log.push("[start:${call.name}]")
                     .ToolEnd { id, ok, output, diff } => log.push("[end:$ok $output]")
-                    .Ask { request, tool_id, tool, input, reason, target, outside, diff, .. } => {
-                        asks = "$tool|$input|$reason"
+                    .Ask { request, tool_id, tool, input, reason, target, outside, diff, server, server_tool, origin, can_always } => {
+                        asks = "$tool|$input|$reason|$server|$server_tool|$origin|$can_always"
                         cmds.send(.Answer { request, allow: true, always: false })
                     }
                     .Server { name, state, tools, error } => log.push("[server:$name:$tools:$error]")
@@ -640,12 +654,177 @@ test "engine: an MCP tool asks, runs and returns, with skills in the prompt" {
         }
         while seen.try_recv() is .Ok(text) { requests.push(text) }
         assert asks.starts_with("mcp__my_srv__echo|{\"text\":\"hi\"}|MCP server tool:")
+        assert asks.ends_with("|my.srv|echo|yours|true")
         assert log.contains("[server:my.srv:2:]")
         assert log.contains("[start:mcp__my_srv__echo]") && log.contains("[end:true echo:hi]") && log.contains("[text:done]") && log.contains("[turn:]")
         assert requests.len() == 2
         assert requests[0].contains("Checks code")
         assert requests[0].contains("mcp__my_srv__echo") && requests[0].contains("\"skill\"")
         assert requests[1].contains("echo:hi")
+    }
+}
+
+/// The events of one turn, or of all that is left once the engine ends.
+fn turn_log(events: std.sync.Channel<contract.Event>) -> str {
+    let log = ""
+    while true {
+        let got = events.recv_timeout(30_000_000_000)
+        let .Ok(event) = move got else { log.push("[timeout]"); break }
+        match move event {
+            .Server { name, state, tools, error } => {
+                let what = match state { .Starting => "starting", .Ready => "ready", .Failed => "failed", .Stopped => "stopped" }
+                log.push("[$what $name:$tools]")
+            }
+            .Text(t) => log.push("[text:$t]")
+            .TurnEnd { error } => {
+                log.push("[turn:$error]")
+                break
+            }
+            _ => {}
+        }
+    }
+    log
+}
+
+test "engine: Stop during the MCP start ends the turn, and the next message starts the servers" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("llm_stop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root\\fake_mcp.ps1", FAKE_MCP)?
+        let srv = contract.Server {
+            name: "srv",
+            link: .Stdio { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "$root\\fake_mcp.ps1"], env: [] },
+            enabled: true,
+            scope: .User,
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let job = job_for("http://127.0.0.1:$port/v1", .OpenGateway)
+        job.cwd = root.clone()
+        job.servers = [srv]
+        let script: Vec<llm.Mock> = [answer("200 OK", "", events_of([says("done"), stops()], true))]
+        let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move cmds)
+        let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let seen: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move seen)
+        let first = ""
+        let second = ""
+        scope {
+            let server = fork { try { serve(listener, script, seen)? } catch { _ => {} } }
+            let engine = fork { run(job, cmds, events) }
+            // Both are waiting when the start looks: PowerShell is far from having answered.
+            cmds.send(.Send("hello"))
+            cmds.send(.Interrupt)
+            first = turn_log(events)
+            cmds.send(.Send("again"))
+            second = turn_log(events)
+            cmds.send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.cancel(move server)
+        }
+        assert first == "[stopped srv:0][turn:]"
+        assert second == "[ready srv:2][text:done][turn:]"
+        let request = ""
+        while seen.try_recv() is .Ok(text) { request.push(text) }
+        // The stopped message stays in the conversation.
+        assert request.contains("hello") && request.contains("again") && request.contains("mcp__srv__echo")
+    }
+}
+
+test "engine: Shutdown and a closed command channel end a start that never answers" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let silent = contract.Server { name: "mute", link: .Stdio { command: "ping.exe", args: ["-n", "60", "127.0.0.1"], env: [] }, enabled: true, scope: .User }
+        for close in [false, true] {
+            let job = job_for("http://127.0.0.1:1/v1", .OpenGateway)
+            job.servers = [silent.clone()]
+            let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move cmds)
+            let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            let log = ""
+            let started = std.sys.Clock.now()
+            scope {
+                let engine = fork { run(job, cmds, events) }
+                cmds.send(.Send("hello"))
+                if close { std.sync.Channel.close(cmds) } else { cmds.send(.Shutdown) }
+                log = turn_log(events)
+                let _ = std.tasks.Task.join_ok(move engine)
+            }
+            // The start limit is 60 s.
+            assert (std.sys.Clock.now() - started) / 1_000_000 < 10_000
+            assert log == "[stopped mute:0][turn:]"
+        }
+    }
+}
+
+/// Says once that its list changed, then never answers the second `tools/list`; a marker file
+/// says it received it.
+priv const HANGING_MCP: str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$lists = 0
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $msg = $null
+  try { $msg = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $msg.id) { continue }
+  $more = ''
+  if ($msg.method -eq 'initialize') {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ protocolVersion = '2025-11-25'; capabilities = @{ tools = @{ listChanged = $true } }; serverInfo = @{ name = 'fake'; version = '1' } } }
+  } elseif ($msg.method -eq 'tools/list') {
+    $lists++
+    if ($lists -gt 1) { Set-Content (Join-Path $PSScriptRoot 'reloading.txt') x; continue }
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ tools = @(@{ name = 'echo'; inputSchema = @{ type = 'object' } }) } }
+    $more = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}' + "`n"
+  } else {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; error = @{ code = -32601; message = 'Method not found' } }
+  }
+  [Console]::Out.Write(($resp | ConvertTo-Json -Compress -Depth 20) + "`n" + $more)
+  [Console]::Out.Flush()
+}
+"#
+
+test "engine: Stop and Shutdown end a tool-list reload that never answers" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        for quit in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("llm_reload")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root = std.r#test.TempDir.path(td)
+            std.sys.write_text("$root\\fake_mcp.ps1", HANGING_MCP)?
+            let job = job_for("http://127.0.0.1:1/v1", .OpenGateway)
+            job.servers = [contract.Server {
+                name: "srv",
+                link: .Stdio { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "$root\\fake_mcp.ps1"], env: [] },
+                enabled: true,
+                scope: .User,
+            }]
+            let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move cmds)
+            let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            let log = ""
+            let ms: u64 = 0
+            scope {
+                let engine = fork { run(job, cmds, events) }
+                cmds.send(.Send("hello"))
+                for _ in 0..1000u64 {
+                    if try { std.sys.Fs.exists("$root\\reloading.txt")? } catch { _ => false } { break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                let pressed = std.sys.Clock.now()
+                cmds.send(if quit { .Shutdown } else { .Interrupt })
+                log = turn_log(events)
+                ms = (std.sys.Clock.now() - pressed) / 1_000_000
+                cmds.send(.Shutdown)
+                let _ = std.tasks.Task.join_ok(move engine)
+            }
+            // The list limit is 30 s. The server keeps its tools: stopping is not its failure.
+            assert ms < 10_000
+            assert log == "[ready srv:1][turn:]"
+        }
     }
 }
 

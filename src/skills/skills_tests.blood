@@ -150,6 +150,12 @@ test "file and body stay in the skill's real folder" {
         sh(dir, "mklink SKILL.md \"$root\\secret.txt\"")?
         assert body(list[one], "") is .None
 
+        // A SKILL.md that is a link to a file beside it, `.env` say, is neither listed nor read.
+        put("$dir\\.env", "KEY=hidden-value")?
+        std.sys.Fs.remove("$dir\\SKILL.md")?
+        sh(dir, "mklink SKILL.md .env")?
+        assert body(list[one], "") is .None && at(find(p, "", true), "one") == 999
+
         // The folder is swapped for a link after it was listed.
         let two = at(list, "two")
         assert body(list[two], "") is .Some(_)

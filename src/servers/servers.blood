@@ -8,6 +8,7 @@ priv const HELLO: str = r#""protocolVersion":"2025-11-25","capabilities":{},"cli
 priv const NEEDS_SIGN_IN: str = "This server requires a sign-in that Tarocco does not support yet."
 /// The process ended while being asked which protocol it speaks: some old servers do.
 priv const DIED_ON_PROBE: str = "probe"
+priv const NO_ANSWER: str = "The server did not answer in time at startup."
 
 priv const PER_SERVER: u64 = 128
 priv const ALL_TOOLS: u64 = 512
@@ -17,7 +18,7 @@ priv const SPECS_MAX: u64 = 200_000
 priv struct Limits {
     start_ms: u64 = 60_000
     /// Left to a server even when the start budget is spent waiting for another one.
-    grace_ms: u64 = 5_000
+    grace_ms: u64 = 1_000
     probe_ms: u64 = 10_000
     list_ms: u64 = 30_000
     call_ms: u64 = 300_000
@@ -26,6 +27,7 @@ priv struct Limits {
 
 struct Conn {
     name: str
+    scope: contract.Scope
     state: contract.ServerState
     error: str
     /// Empty for HTTP, and once the server is gone.
@@ -69,11 +71,11 @@ pub struct Hub {
 
 priv fn never() -> bool { false }
 
-priv fn new_conn(name: str) -> servers.Conn {
+priv fn new_conn(name: str, scope: contract.Scope) -> servers.Conn {
     let framer = Vec.new_linear<mcp.LineFramer>()
     try { framer.push_linear(mcp.LineFramer.new(4_194_304)?) } catch { _ => {} }
     Conn {
-        name: clean(cut(name, 64)), state: .Starting, error: "", child: Vec.new_linear<std.sys.IoChild>(), framer,
+        name: clean(cut(name, 64)), scope, state: .Starting, error: "", child: Vec.new_linear<std.sys.IoChild>(), framer,
         url: .None, headers: [], session: "", version: "", modern: false, next_id: 0, unanswered: 0,
         stale: false, lists: false, notifies: false,
     }
@@ -101,7 +103,8 @@ priv fn ask(mut conn: servers.Conn, method: str, name: str, extra: Vec<(str, str
     }
     let gave_up = reply is .Stopped || reply is .Late
     // Over HTTP, closing the response is the cancellation in the modern protocol.
-    if gave_up && method != "initialize" && method != "server/discover" && !(web && conn.modern) {
+    // Only a tool call is worth a cancellation: the other requests change nothing, and Stop must not wait.
+    if gave_up && method == "tools/call" && !(web && conn.modern) {
         let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}"
         if web { let _ = web_exchange(mut conn, 0, "notifications/cancelled", "", [], cancel, 3_000, bytes_max, never) } else { let _ = send_line(mut conn, cancel) }
     }
@@ -180,7 +183,7 @@ priv fn settle_modern(mut conn: servers.Conn, message: str) -> str {
 }
 
 /// "" once the server is ready to be asked for its tools, else why not.
-priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadline: u64) -> str needs { net.Http, std.sys.Clock } {
+priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadline: u64, stopped: () -> bool) -> str needs { net.Http, std.sys.Clock } {
     let web = conn.url is .Some(_)
     // The id of a probe still unanswered: a slow modern server may answer it later.
     let pending: u64 = 0
@@ -195,7 +198,7 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
             conn.modern = true
             conn.version = MODERN
         }
-        let reply = ask(mut conn, "server/discover", "", [], "", 0, ms, limits.bytes, never)
+        let reply = ask(mut conn, "server/discover", "", [], "", 0, ms, limits.bytes, stopped)
         conn.modern = false
         conn.version = ""
         match reply {
@@ -215,14 +218,18 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
                     if !older { return "This server speaks an MCP version that Tarocco does not know." }
                 }
             }
-            .Late => pending = conn.next_id
+            .Late => {
+                // The shared start time is spent: a silent server is not waited for twice.
+                if std.sys.Clock.now() >= deadline { return NO_ANSWER }
+                pending = conn.next_id
+            }
             .Lost(why) => return DIED_ON_PROBE
             .Failed(why) => return why.clone()
             .Stopped => return "Stopped."
             .TooBig => return "The server is sending too much data."
         }
     }
-    let reply = ask(mut conn, "initialize", "", [], HELLO, pending, left(deadline, limits.grace_ms), limits.bytes, never)
+    let reply = ask(mut conn, "initialize", "", [], HELLO, pending, left(deadline, limits.grace_ms), limits.bytes, stopped)
     match reply {
         .Got(m) => {
             if strings_at(m, "result", "", "supportedVersions").contains(MODERN) { return settle_modern(mut conn, m) }
@@ -237,7 +244,7 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
             read_capabilities(mut conn, m)
             let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
             if web {
-                let _ = web_exchange(mut conn, 0, "notifications/initialized", "", [], ready, left(deadline, limits.grace_ms), limits.bytes, never)
+                let _ = web_exchange(mut conn, 0, "notifications/initialized", "", [], ready, left(deadline, limits.grace_ms), limits.bytes, stopped)
             } else if !send_line(mut conn, ready) {
                 return "The server is no longer reading its messages."
             }
@@ -248,7 +255,7 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
         } else {
             http_trouble(status)
         }
-        .Late => "The server did not answer in time at startup."
+        .Late => NO_ANSWER
         .Lost(why) => why.clone()
         .Failed(why) => why.clone()
         .Stopped => "Stopped."
@@ -382,15 +389,26 @@ priv fn drop_server(mut hub: servers.Hub, index: u64, why: str) needs { std.sys.
     notice(mut hub, index)
 }
 
+/// Ends one server at once because the user stopped the start: not a failure.
+priv fn halt(mut hub: servers.Hub, index: u64) needs { std.sys.Process } {
+    hang_up(mut hub.conns[index].child)
+    // No goodbye later: it would wait on a server that may not answer.
+    hub.conns[index].session = ""
+    hub.conns[index].state = .Stopped
+    hub.conns[index].error = ""
+    for i in 0..hub.tools.len() { if hub.tools[i].conn == index { hub.tools[i].live = false } }
+    notice(mut hub, index)
+}
+
 /// "" once every page of the list is registered.
-priv fn list_tools(mut hub: servers.Hub, index: u64) -> str needs { net.Http, std.sys.Clock } {
+priv fn list_tools(mut hub: servers.Hub, index: u64, ms: u64, stopped: () -> bool) -> str needs { net.Http, std.sys.Clock } {
     let found: Vec<servers.Tool> = []
     let cursor = ""
     let web = hub.conns[index].url is .Some(_)
     for page in 0..20u64 {
         if !hub.conns[index].lists { break }
         let members = if cursor == "" { "" } else { "\"cursor\":${std.json.encode(cursor.clone())}" }
-        let reply = ask(mut hub.conns[index], "tools/list", "", [], members, 0, hub.limits.list_ms, hub.limits.bytes, never)
+        let reply = ask(mut hub.conns[index], "tools/list", "", [], members, 0, ms, hub.limits.bytes, stopped)
         let .Got(m) = reply else {
             return match reply {
                 .Status(status, _) => http_trouble(status)
@@ -449,7 +467,7 @@ priv fn launch(mut conn: servers.Conn, command: str, shown: str, args: Vec<str>,
 
 /// Prepares one server: its process is started, or its address read.
 priv fn start(server: contract.Server, cwd: str, env: Vec<str>) -> servers.Conn needs { std.sys.Process, std.sys.Fs } {
-    let conn = new_conn(server.name)
+    let conn = new_conn(server.name, server.scope)
     let .Some(ready) = servers.expand(server, env) else {
         let missing: Vec<str> = []
         for name in servers.variables(server) { if env_get(env, name) == "" { missing.push(name.clone()) } }
@@ -472,22 +490,29 @@ priv fn start(server: contract.Server, cwd: str, env: Vec<str>) -> servers.Conn 
     conn
 }
 
-priv fn connect(mut hub: servers.Hub, index: u64, server: contract.Server, cwd: str, env: Vec<str>, deadline: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+priv fn connect(mut hub: servers.Hub, index: u64, server: contract.Server, cwd: str, env: Vec<str>, deadline: u64, stopped: () -> bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
     if hub.conns[index].state == .Failed {
         notice(mut hub, index)
         return
     }
-    let why = greet(mut hub.conns[index], true, hub.limits, deadline)
+    let why = greet(mut hub.conns[index], true, hub.limits, deadline, stopped)
+    // The caller stops every server.
+    if stopped() { return }
     if why == DIED_ON_PROBE && server.link is .Stdio {
         hang_up(mut hub.conns[index].child)
         let again = start(server, cwd, env)
         let old = std.mem.replace(mut hub.conns[index], move again)
         discard_conn(move old)
-        why = if hub.conns[index].error == "" { greet(mut hub.conns[index], false, hub.limits, deadline) } else { hub.conns[index].error.clone() }
+        why = if hub.conns[index].error == "" { greet(mut hub.conns[index], false, hub.limits, deadline, stopped) } else { hub.conns[index].error.clone() }
     } else if why == DIED_ON_PROBE {
         why = "The connection to the server failed."
     }
-    if why == "" { why = list_tools(mut hub, index) }
+    if why == "" {
+        let budget = left(deadline, hub.limits.grace_ms)
+        let ms = if budget < hub.limits.list_ms { budget } else { hub.limits.list_ms }
+        why = list_tools(mut hub, index, ms, stopped)
+    }
+    if stopped() { return }
     if why != "" {
         drop_server(mut hub, index, why)
         return
@@ -508,26 +533,34 @@ priv fn discard_conn(move conn: servers.Conn) needs { std.sys.Process } {
     framer.drain_with({ move f => let _ = move f })
 }
 
-priv fn open_with(list: Vec<contract.Server>, cwd: str, env: Vec<str>, limits: servers.Limits) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
-    let around = if env.is_empty() { read_environment() } else { env.clone() }
+fn open_with(list: Vec<contract.Server>, cwd: str, env: Vec<str>, limits: servers.Limits, stopped: () -> bool) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
     let own = servers.Limits { start_ms: limits.start_ms, grace_ms: limits.grace_ms, probe_ms: limits.probe_ms, list_ms: limits.list_ms, call_ms: limits.call_ms, bytes: limits.bytes }
     let hub = Hub { conns: Vec.new_linear<servers.Conn>(), tools: [], notices: [], secrets: [], limits: own }
     let wanted: Vec<contract.Server> = []
     for s in list { if s.enabled { wanted.push(s.clone()) } }
+    let around = if env.is_empty() && !wanted.is_empty() { read_environment() } else { env.clone() }
     let deadline = std.sys.Clock.now() + limits.start_ms * 1_000_000
     // Every process first, so that they boot side by side.
     for s in wanted {
         for secret in secrets_of(s, around) { hub.secrets.push(secret.clone()) }
         hub.conns.push_linear(start(s, cwd, around))
     }
-    for i in 0..wanted.len() { connect(mut hub, i, wanted[i], cwd, around, deadline) }
+    for i in 0..wanted.len() {
+        if stopped() { break }
+        connect(mut hub, i, wanted[i], cwd, around, deadline, stopped)
+    }
+    if stopped() {
+        for i in 0..hub.conns.len() { halt(mut hub, i) }
+    }
     hub
 }
 
-/// Starts every enabled server of `list` and waits for its tools. It expands `${VAR}` itself: do
-/// not call `expand` first. `env` is the environment as "NAME=value"; empty means this process's.
-pub fn open(list: Vec<contract.Server>, cwd: str, env: Vec<str>) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
-    open_with(list, cwd, env, Limits {})
+/// Starts every enabled server of `list` and waits for its tools, all against one start deadline.
+/// It expands `${VAR}` itself: do not call `expand` first. `env` is the environment as
+/// "NAME=value"; empty means this process's. `stopped` is polled while waiting: once true (it must
+/// stay true) every process is ended and every server is `Stopped`.
+pub fn open(list: Vec<contract.Server>, cwd: str, env: Vec<str>, stopped: () -> bool) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+    open_with(list, cwd, env, Limits {}, stopped)
 }
 
 /// The OpenAI function objects, joined by commas; "" when there is none. In Plan only the tools
@@ -550,6 +583,15 @@ priv fn find(hub: servers.Hub, tool: str) -> Option<u64> {
 }
 
 pub fn owns(hub: servers.Hub, tool: str) -> bool { find(hub, tool) is .Some(_) }
+
+/// What a permission card says about a tool: its server's name, its own name (the server's words,
+/// untrusted) and who declared the server.
+pub fn about(hub: servers.Hub, tool: str) -> Option<(str, str, contract.Scope)> {
+    let at = find(hub, tool)?
+    let index = hub.tools[at].conn
+    let real = hide(clean(hub.tools[at].real), hub.secrets).replace("\n", " ").replace("\t", " ")
+    .Some((hub.conns[index].name.clone(), cut(real, 128), hub.conns[index].scope))
+}
 
 /// What the server claims: it narrows what Plan offers, and never skips a question.
 pub fn read_only(hub: servers.Hub, tool: str) -> bool {
@@ -615,7 +657,7 @@ priv fn run_call(mut hub: servers.Hub, at: u64, input: str, stopped: () -> bool)
     // The server forgot the session: open another one, then ask once more.
     if reply is .Status(404, _) && hub.conns[index].session != "" {
         let deadline = std.sys.Clock.now() + hub.limits.list_ms * 1_000_000
-        if greet(mut hub.conns[index], false, hub.limits, deadline) == "" {
+        if greet(mut hub.conns[index], false, hub.limits, deadline, stopped) == "" {
             reply = ask(mut hub.conns[index], "tools/call", real, headers, members, 0, hub.limits.call_ms, hub.limits.bytes, stopped)
         }
     }
@@ -642,8 +684,9 @@ pub fn call(mut hub: servers.Hub, tool: str, input: str, stopped: () -> bool) ->
 }
 
 /// What changed since the last call: states, and lists the servers said had changed. Also empties
-/// what idle servers wrote, so call it between turns.
-pub fn events(mut hub: servers.Hub) -> Vec<contract.Event> needs { std.sys.Process, std.sys.Clock, net.Http } {
+/// what idle servers wrote, so call it between turns. `stopped` is polled while a list is read
+/// again: once true (it must stay true) that reading is left for the next call.
+pub fn events(mut hub: servers.Hub, stopped: () -> bool) -> Vec<contract.Event> needs { std.sys.Process, std.sys.Clock, net.Http } {
     for i in 0..hub.conns.len() {
         if hub.conns[i].state != .Ready { continue }
         if hub.conns[i].url is .None {
@@ -659,10 +702,13 @@ pub fn events(mut hub: servers.Hub) -> Vec<contract.Event> needs { std.sys.Proce
                 continue
             }
         }
-        if hub.conns[i].stale {
+        if hub.conns[i].stale && !stopped() {
             hub.conns[i].stale = false
-            let why = list_tools(mut hub, i)
-            if why == "" { notice(mut hub, i) } else { drop_server(mut hub, i, why) }
+            let why = list_tools(mut hub, i, hub.limits.list_ms, stopped)
+            // The user's Stop is no fault of the server: it keeps the tools it had.
+            if stopped() { hub.conns[i].stale = true }
+            else if why == "" { notice(mut hub, i) }
+            else { drop_server(mut hub, i, why) }
         }
     }
     let out = hub.notices.clone()

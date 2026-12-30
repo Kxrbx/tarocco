@@ -128,10 +128,13 @@ priv fn flag(value: Option<str>, fallback: bool) -> bool {
     }
 }
 
+/// A SKILL.md that is a link to another name (a `.env` beside it) is not one.
+priv fn own_document(path: str, dir: str) -> bool { under(path, dir) && low(path).ends_with("\\skill.md") }
+
 /// The skill in the real folder `dir`, or None when there is no usable SKILL.md in it.
 priv fn read_skill(dir: str, folder: str, scope: contract.Scope, in_claude: bool) -> Option<contract.Skill> needs { std.sys.Fs } {
     let (path, info) = step(dir, "SKILL.md", 0)?
-    if !(info.kind is .File) || !under(path, dir) { return .None }
+    if !(info.kind is .File) || !own_document(path, dir) { return .None }
     let bytes = head(path, HEAD)?
     let (lines, end, start) = split_document(std.text.from_utf8_lossy(bytes.view_of()))
     let name = field(lines, end, "name") ?? ""
@@ -211,7 +214,7 @@ priv fn text_of(path: str, len: u64) -> Option<str> needs { std.sys.Fs } {
 pub fn body(skill: contract.Skill, args: str) -> Option<str> needs { std.sys.Fs } {
     let dir = own_dir(skill)?
     let (path, info) = step(dir, "SKILL.md", 0)?
-    if !(info.kind is .File) || !under(path, dir) { return .None }
+    if !(info.kind is .File) || !own_document(path, dir) { return .None }
     let (lines, _, start) = split_document(text_of(path, info.len)?)
     let rest = [lines[i].clone() for i in start..lines.len()]
     let text = std.text.join(rest, "\n").trim()

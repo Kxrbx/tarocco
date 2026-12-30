@@ -135,7 +135,8 @@ pub fn project(cwd: str) -> Vec<contract.Server> needs { std.sys.Fs } {
 pub fn fingerprint(cwd: str, server: contract.Server) -> str {
     let folder = std.text.lower(cwd.replace("/", "\\"))
     while folder.ends_with("\\") { folder = folder[0..folder.len() - 1].clone() }
-    let whole = "[${quoted(folder)},${quoted(server.name)},{${link_json(server.link)}}]"
+    // 2: approvals given on the first project-server card are no longer honored.
+    let whole = "[2,${quoted(folder)},${quoted(server.name)},{${link_json(server.link)}}]"
     std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(whole)), .UrlNoPad)
 }
 

@@ -25,6 +25,8 @@ struct Engine {
     /// MCP servers of this job and the skills the model may load or the user may call.
     hub: servers.Hub
     skills: Vec<contract.Skill>
+    /// `Job.servers` until `hub` has started them; kept when the user stopped the start.
+    unstarted: Vec<contract.Server>
 }
 
 fn provider_base(provider: contract.Provider, base_url: str) -> str {
@@ -50,7 +52,7 @@ fn engine_with(job: contract.Job, move hub: servers.Hub) -> llm.Engine {
         provider: job.provider, base, key: job.key.trim(), session: job.session.clone(), cwd: job.cwd.clone(),
         model: job.model.clone(), mode: job.mode, next_model: job.model.clone(), next_mode: job.mode,
         wire, queued: "", allowed: Set.new<str>(), ids, stop: false, quit: false,
-        hub, skills: job.skills.clone(),
+        hub, skills: job.skills.clone(), unstarted: job.servers.clone(),
     }
 }
 
@@ -276,7 +278,12 @@ fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.
     let id = "ask-${net.Http.serial()}"
     let reason = ask_reason(call.name, tools.target("list", "{}", e.cwd), target, outside)
     let diff = tools.preview(call.name, call.args, e.cwd)
-    emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff, server: "", server_tool: "", origin: "", can_always: !key.is_empty() })
+    // All "" for a built-in tool.
+    let (server, server_tool, origin) = match servers.about(e.hub, call.name.clone()) {
+        .Some(a) => (a.0, a.1, if a.2 == .Project { "this project" } else { "yours" })
+        .None => ("", "", "")
+    }
+    emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff, server, server_tool, origin, can_always: !key.is_empty() })
     while !e.stop {
         let command = try { cmds.recv()? } catch {
             _ => {
@@ -397,9 +404,13 @@ fn all_specs(e: llm.Engine, mode: contract.Mode) -> str {
     "${base[0..base.len() - 1].clone()},$extra]"
 }
 
-/// Emits the MCP server state changes since the last call.
-fn service_events(mut e: llm.Engine, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Clock, net.Http } {
-    let all = servers.events(mut e.hub)
+/// Emits the MCP server state changes since the last call. A server may have its list read again
+/// here, so commands are still taken.
+fn service_events(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Clock, net.Http } {
+    let already = e.stop
+    let pending: Vec<contract.Command> = []
+    let all = servers.events(mut e.hub) { already || set_aside(cmds, mut pending) }
+    for command in move pending { engine_take(mut e, move command) }
     for ev in move all { emit(events, move ev) }
 }
 
@@ -423,6 +434,10 @@ fn run_skill(list: Vec<contract.Skill>, input: str) -> tools.Outcome needs { std
         for s in list {
             if !s.by_model || std.text.ascii_lower_str(s.name.clone()) != std.text.ascii_lower_str(name.clone()) { continue }
             if !rel.is_empty() {
+                // The guard of the `read` tool, on the name as written and on where it really leads.
+                if tools.verdict("read", "{\"path\":${std.json.encode(rel.clone())}}", s.dir.clone(), .Manual) != .Allow {
+                    return failed_outcome("Refused: protected (.env, credentials, keys or git data) or outside the skill's folder. The skill tool never returns such a file.")
+                }
                 let .Some(found) = skills.file(s.clone(), rel.clone()) else {
                     return failed_outcome("File not found in this skill, or outside its folder.")
                 }
@@ -445,6 +460,39 @@ fn run_skill_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, e
     }
     emit(events, .ToolEnd { id: call.id.clone(), ok: done.ok, output: done.output.clone(), diff: done.diff.clone() })
     if done.output.is_empty() { "(no output)" } else { done.output.clone() }
+}
+
+/// Puts the waiting commands aside while `hub` is busy; true once one of them, or a closed
+/// channel, ends that work. The caller takes them afterwards.
+fn set_aside(cmds: std.sync.Channel<contract.Command>, mut pending: Vec<contract.Command>) -> bool {
+    let closed = false
+    while true {
+        match cmds.try_recv() {
+            .Ok(c) => pending.push(move c)
+            .Err(why) => {
+                closed = why is .Closed
+                break
+            }
+        }
+    }
+    for c in pending { if c is .Interrupt || c is .Shutdown { return true } }
+    closed
+}
+
+/// Starts the job's MCP servers, still reading commands: Stop ends them, and the next message
+/// starts them again.
+fn start_servers(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+    if e.unstarted.is_empty() { return }
+    let pending: Vec<contract.Command> = []
+    let stopped = false
+    let hub = servers.open(e.unstarted.clone(), e.cwd.clone(), []) {
+        if set_aside(cmds, mut pending) { stopped = true }
+        stopped
+    }
+    let before = std.mem.replace(mut e.hub, move hub)
+    servers.close(move before)
+    if !stopped { e.unstarted = [] }
+    for command in move pending { engine_take(mut e, move command) }
 }
 
 /// An MCP tool: always asked, except in Plan where only tools the server marks read-only are
@@ -482,22 +530,10 @@ fn run_mcp(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: 
         refusal = forbidden
     }
     let done = if go {
-        let stop_now = false
         let pending: Vec<contract.Command> = []
-        let result = servers.call(mut e.hub, call.name.clone(), call.args.clone()) {
-            while true {
-                match cmds.try_recv() {
-                    .Ok(c) => {
-                        if c is .Interrupt || c is .Shutdown { stop_now = true }
-                        pending.push(move c)
-                    }
-                    .Err(_) => break
-                }
-            }
-            stop_now
-        }
+        let result = servers.call(mut e.hub, call.name.clone(), call.args.clone()) { set_aside(cmds, mut pending) }
         for command in move pending { engine_take(mut e, move command) }
-        service_events(mut e, events)
+        service_events(mut e, cmds, events)
         result
     } else {
         failed_outcome(refusal.clone())
@@ -509,11 +545,13 @@ fn run_mcp(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: 
 fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { net.Http, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     e.stop = false
     e.wire.push(user_message(outgoing(e.skills.clone(), text)))
-    service_events(mut e, events)
+    start_servers(mut e, cmds)
+    service_events(mut e, cmds, events)
     for step in 0..50u64 {
         engine_poll(mut e, cmds)
         if e.stop { break }
-        service_events(mut e, events)
+        service_events(mut e, cmds, events)
+        if e.stop { break }
         e.model = e.next_model.clone()
         e.mode = e.next_mode
         let spec = all_specs(e, e.mode)
@@ -552,10 +590,9 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
 
 /// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
 pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { net.Http, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let hub = servers.open(job.servers.clone(), job.cwd.clone(), [])
-    let e = engine_with(job, move hub)
-    let first = servers.events(mut e.hub)
-    for ev in move first { emit(events, move ev) }
+    // Nothing to start yet: the first message does it, with Stop working meanwhile.
+    let none = servers.open([], "", []) { false }
+    let e = engine_with(job, move none)
     while !e.quit {
         if !e.queued.is_empty() {
             let text = e.queued.clone()

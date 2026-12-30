@@ -42,6 +42,13 @@ pub struct State {
     /// MCP servers and skills of the job.
     servers: Vec<contract.Server>
     skills: Vec<contract.Skill>
+    /// Skills switched off in Tarocco, and every name they answer to.
+    off: Vec<contract.Skill>
+    off_names: Vec<str>
+    /// MCP servers the CLI says it has, and the real names it gives for their tools, by
+    /// "server\nmcp__server__tool": what a permission card shows.
+    listed: Vec<str>
+    real: Map<str, Vec<str>>
     /// Values no error text may show.
     secrets: Vec<str>
     /// MCP tools the CLI says only read, and the last state reported for each server.
@@ -60,7 +67,7 @@ pub fn new_state(cwd: str, session: str, model: str, mode: contract.Mode) -> cla
         cwd: cwd.clone(), session: session.clone(), model: model.clone(), mode, quit: false, busy: false, queued: [],
         ready: false, drop: false, why: "", interrupted: false, signed_out: false, mode_pending: 0, out: [], emit: [],
         asks: Map.new<str, claude.Pending>(), tools: Map.new<str, claude.Running>(), streamed: Set.new<str>(), message: "", requests: 0,
-        always: Set.new<str>(), servers: [], skills: [], secrets: [], read_only: Set.new<str>(), reported: Map.new<str, str>(),
+        always: Set.new<str>(), servers: [], skills: [], off: [], off_names: [], listed: [], real: Map.new<str, Vec<str>>(), secrets: [], read_only: Set.new<str>(), reported: Map.new<str, str>(),
     }
 }
 
@@ -75,6 +82,8 @@ pub fn reset(mut st: claude.State) {
     st.out = ["{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}"]
     st.asks = Map.new<str, claude.Pending>()
     st.read_only = Set.new<str>()
+    st.listed = []
+    st.real = Map.new<str, Vec<str>>()
     st.reported = Map.new<str, str>()
     st.tools = Map.new<str, claude.Running>()
     st.streamed = Set.new<str>()
@@ -180,9 +189,20 @@ fn outgoing(list: Vec<contract.Skill>, text: str) -> str needs { std.sys.Fs } {
     if skill.in_claude { return text.clone() }
     let .Some(body) = skills.body(skill, call.args.clone()) else { return text.clone() }
     // The CLI attaches the file an `@path` names, without a card: a skill must not get that.
-    let out = body.clone()
-    for gap in [" ", "\n", "\t", "\r"] { out = out.replace("$gap@", "$gap@ ") }
+    let out = ""
+    let after_gap = false
+    for c in body.chars() {
+        out.push_char(c)
+        if after_gap && c == '@' { out.push(" ") }
+        after_gap = blank(c)
+    }
     out
+}
+
+/// Every Unicode white space and separator, plus the invisible ones the CLI's `\s` also takes.
+fn blank(c: u32) -> bool {
+    c <= 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || c == 0x180e || (c >= 0x2000 && c <= 0x200b)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
 }
 
 pub fn command(mut st: claude.State, move cmd: contract.Command) needs { std.sys.Fs } {
@@ -190,7 +210,12 @@ pub fn command(mut st: claude.State, move cmd: contract.Command) needs { std.sys
         .Send(text) => {
             st.busy = true
             st.interrupted = false
-            let sent = outgoing(st.skills, text)
+            // A switched-off skill's `/name` must not reach the CLI as a command.
+            let sent = if skills.match_command(st.off.clone(), text.clone()) is .Some(_) && skills.match_command(st.skills.clone(), text.clone()) is .None {
+                "A skill switched off in Tarocco was not run. The user typed: $text"
+            } else {
+                outgoing(st.skills, text)
+            }
             if st.ready { st.out.push(user_line(sent)) } else { st.queued.push(sent) }
         }
         .Answer { request, allow, always } => {
@@ -323,12 +348,49 @@ fn shown_name(name: str) -> str {
 /// How the CLI spells a server inside `mcp__server__tool`.
 fn tool_part(name: str) -> str {
     let out = ""
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        out.push_byte(if plain { b } else { 95u8 })
+    for c in name.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        // The CLI counts in UTF-16: one `_` per unit.
+        if plain { out.push_char(c) } else { out.push(if c > '\u{ffff}' { "__" } else { "_" }) }
     }
     out
+}
+
+/// The server and tool behind `mcp__server__tool` and who declared the server, as the permission
+/// card says them. The CLI folds names, so several servers or tools can answer to one: all are
+/// then named, under the least trusted origin, and `sure` is false, so nothing is remembered.
+fn behind(st: claude.State, tool: str) -> (str, str, str, bool) {
+    if !tool.starts_with("mcp__") { return ("", "", "", true) }
+    let names: Vec<str> = [s.name.clone() for s in st.servers]
+    for n in st.listed { if !names.contains(n) { names.push(n.clone()) } }
+    let found: Vec<str> = []
+    let reals: Vec<str> = []
+    let project = false
+    let theirs = false
+    for n in names {
+        let prefix = "mcp__${tool_part(n)}__"
+        if !tool.starts_with(prefix) { continue }
+        found.push(shown_name(n))
+        let own = false
+        for s in st.servers {
+            if s.name != n { continue }
+            own = true
+            if s.scope == .Project { project = true }
+        }
+        if !own { theirs = true }
+        for r in st.real.lookup("$n\n$tool") ?? [tool[prefix.len()..].clone()] {
+            if !reals.contains(r) { reals.push(r.clone()) }
+        }
+    }
+    if found.is_empty() { return ("", "", "", true) }
+    let origin = if project { "this project" } else if theirs { "Claude Code" } else { "yours" }
+    let sure = found.len() == 1 && reals.len() == 1
+    (std.text.join(found, " / "), shown_name(redact(st.secrets, std.text.join(reals, " / "))), origin, sure)
+}
+
+/// A server the CLI has, unless it is turned off there.
+fn listed(mut st: claude.State, name: str, status: str) {
+    if status != "disabled" && !st.listed.contains(name) { st.listed.push(name.clone()) }
 }
 
 fn state_of(status: str) -> (contract.ServerState, str) {
@@ -357,7 +419,9 @@ fn on_servers(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad 
             let prefix = "mcp__${tool_part(name)}__"
             let count: u64 = 0
             for t in tools { if t.starts_with(prefix) { count += 1 } }
-            let (state, error) = state_of(server.str_or("status", "")?)
+            let status = server.str_or("status", "")?
+            listed(mut st, name, status)
+            let (state, error) = state_of(status)
             report(mut st, shown_name(name), state, count, error)
         }
     }
@@ -380,7 +444,9 @@ pub fn report(mut st: claude.State, name: str, state: contract.ServerState, tool
 
 /// The answer to `mcp_status`.
 fn on_statuses(mut st: claude.State, response: std.json.Cursor) fails { std.json.Bad } {
-    let found: Set<str> = Set.new<str>()
+    let reading: Vec<str> = []
+    let writing: Set<str> = Set.new<str>()
+    let real: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     let list = response.field("response")?.field("mcpServers")?
     while list.next_elem()? is .Some(server) {
         let name = server.str_or("name", "")?
@@ -389,16 +455,28 @@ fn on_statuses(mut st: claude.State, response: std.json.Cursor) fails { std.json
             let tools = offered
             while tools.next_elem()? is .Some(t) {
                 count += 1
-                let .Some(notes) = t.opt_field("annotations")? else { continue }
-                if !notes.bool_or("readOnly", false)? { continue }
                 let tool = t.str_or("name", "")?
-                let _ = found.insert(if tool.starts_with("mcp__") { tool } else { "mcp__${tool_part(name)}__${tool_part(tool)}" })
+                let exposed = if tool.starts_with("mcp__") { tool.clone() } else { "mcp__${tool_part(name)}__${tool_part(tool)}" }
+                if !tool.starts_with("mcp__") {
+                    let key = "$name\n$exposed"
+                    let same = real.lookup(key.clone()) ?? []
+                    same.push(tool)
+                    real.insert(key, same)
+                }
+                let reads = if t.opt_field("annotations")? is .Some(notes) { notes.bool_or("readOnly", false)? } else { false }
+                if reads { reading.push(exposed) } else { let _ = writing.insert(exposed) }
             }
         }
-        let (state, error) = state_of(server.str_or("status", "")?)
+        let status = server.str_or("status", "")?
+        listed(mut st, name, status)
+        let (state, error) = state_of(status)
         report(mut st, shown_name(name), state, count, error)
     }
+    // A name two tools fold to only reads when both do.
+    let found: Set<str> = Set.new<str>()
+    for name in reading { if !writing.contains(name) { let _ = found.insert(name.clone()) } }
     st.read_only = found
+    st.real = real
 }
 
 fn on_session(mut st: claude.State, id: str) {
@@ -469,7 +547,8 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
     let touch = claude.touch(st.cwd, tool, input, blocked)
     // Outside the project and guarded files are asked every time: nothing to remember there.
     // The CLI's `permission_suggestions` are never sent back: they widen to prefixes and modes.
-    let key = if touch.outside { "" } else { claude.always_key(tool, input, touch.target) }
+    let (server, server_tool, origin, sure) = behind(st, tool)
+    let key = if touch.outside || !sure { "" } else { claude.always_key(tool, input, touch.target) }
     if st.mode != .Plan && !key.is_empty() && st.always.contains(key.clone()) {
         respond(mut st, id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
         return
@@ -479,7 +558,7 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
     st.emit.push(.Ask {
         request: id, tool_id: ask.str_or("tool_use_id", "")?, tool, input, reason: cli_reason(ask),
         target: touch.target, outside: touch.outside, diff: touch.diff,
-        server: "", server_tool: "", origin: "", can_always,
+        server, server_tool, origin, can_always,
     })
 }
 
