@@ -1,0 +1,190 @@
+/// Markdown (through pkg/md) into an owned list of blocks. Pure: no drawing.
+namespace blocks
+
+pub struct Run {
+    text: str
+    bold: bool = false
+    italic: bool = false
+    code: bool = false
+    strike: bool = false
+    /// Only http and https destinations are kept.
+    link: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Para
+    Head
+    Code
+    Table
+    Rule
+}
+
+pub struct Node {
+    kind: blocks.NodeKind
+    level: u64 = 0
+    quote: u64 = 0
+    depth: u64 = 0
+    /// List marker on the first block of an item.
+    marker: str = ""
+    runs: Vec<blocks.Run> = []
+    code: str = ""
+    lang: str = ""
+    /// Table: rows, then cells, then runs. The first row is the header.
+    cells: Vec<Vec<Vec<blocks.Run>>> = []
+}
+
+fn utf8(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
+
+fn web_link(url: str) -> bool {
+    let l = std.text.ascii_lower_str(url)
+    l.starts_with("https://") || l.starts_with("http://")
+}
+
+priv struct Style {
+    bold: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    link: str = ""
+}
+
+priv fn push_run(mut out: Vec<blocks.Run>, s: blocks.Style, move text: str, code: bool) {
+    if text.is_empty() { return }
+    out.push(blocks.Run { text, bold: s.bold > 0, italic: s.italic > 0, code, strike: s.strike > 0, link: s.link.clone() })
+}
+
+priv fn inline_event(mut out: Vec<blocks.Run>, mut s: blocks.Style, ev: md.Inline) {
+    match ev {
+        .Text { text } => push_run(mut out, s, utf8(text), false)
+        .Html { text } => push_run(mut out, s, utf8(text), false)
+        .Code { text } => push_run(mut out, s, utf8(text), true)
+        .Autolink { text, safe, .. } => {
+            let t = utf8(text)
+            let url = if web_link(t) { t.clone() } else { "" }
+            if url.is_empty() && safe && t.starts_with("www.") {
+                url.push("http://")
+                url.push(t)
+            }
+            let l = blocks.Style { link: url, bold: s.bold, italic: s.italic, strike: s.strike }
+            push_run(mut out, l, t, false)
+        }
+        .Open { tag } => match tag { .Em => s.italic += 1, .Strong => s.bold += 1, .Del => s.strike += 1 }
+        .Close { tag } => match tag { .Em => s.italic -= 1, .Strong => s.bold -= 1, .Del => s.strike -= 1 }
+        .Link { dest, .. } => {
+            let url = utf8(dest)
+            s.link = if web_link(url) { url } else { "" }
+        }
+        .EndLink => s.link = ""
+        // Remote images are never loaded: the reader gets a link to click.
+        .Image { dest, .. } => {
+            let url = utf8(dest)
+            s.link = if web_link(url) { url } else { "" }
+            push_run(mut out, s, "Image : ", false)
+        }
+        .EndImage => s.link = ""
+        .Break { kind } => push_run(mut out, s, if kind is .Hard { "\n" } else { " " }, false)
+    }
+}
+
+priv fn runs_of(mut inl: md.Inlines, text: [u8], cell: bool) -> Vec<blocks.Run> {
+    let out: Vec<blocks.Run> = []
+    let s = blocks.Style {}
+    if cell {
+        inl.parse_cell(text, |ev| { inline_event(mut out, mut s, ev) })
+    } else {
+        inl.parse(text, |ev| { inline_event(mut out, mut s, ev) })
+    }
+    out
+}
+
+priv struct Walk {
+    quote: u64 = 0
+    depth: u64 = 0
+    marker: str = ""
+    out: Vec<blocks.Node> = []
+}
+
+priv fn Walk.add(mut w: blocks.Walk, move n: blocks.Node) {
+    n.quote = w.quote
+    n.depth = w.depth
+    n.marker = w.marker.clone()
+    w.marker = ""
+    w.out.push(move n)
+}
+
+priv fn block_event(mut w: blocks.Walk, batch: md.Batch, mut inl: md.Inlines, e: md.Block) {
+    match e {
+        .Quote { count } => w.quote += count
+        .EndQuote { count } => w.quote -= std.num.min<u64>(count, w.quote)
+        .Item { kind, task, .. } => {
+            w.depth += 1
+            w.marker = match task {
+                .Checked => "☑"
+                .Unchecked => "☐"
+                .None => match kind { .Bullet => "•", .Ordered { start } => "$start." }
+            }
+        }
+        .EndItem => w.depth -= std.num.min<u64>(1, w.depth)
+        .EndList { count, .. } => w.depth -= std.num.min<u64>(count, w.depth)
+        .Heading { level, text } => {
+            let runs = runs_of(mut inl, batch.text[text.start..text.end], false)
+            w.add(blocks.Node { kind: .Head, level, runs })
+        }
+        .Para { text, .. } => {
+            let runs = runs_of(mut inl, batch.text[text.start..text.end], false)
+            w.add(blocks.Node { kind: .Para, runs })
+        }
+        .Rule => w.add(blocks.Node { kind: .Rule })
+        .Code { info, text } => {
+            let info_s = utf8(batch.text[info.start..info.end])
+            let words = info_s.trim().split(" ")
+            let lang = if words.len() > 0 { words[0].clone() } else { "" }
+            let code = utf8(batch.text[text.start..text.end])
+            if code.ends_with("\n") { code = code[0..code.len() - 1].clone() }
+            w.add(blocks.Node { kind: .Code, code, lang })
+        }
+        .Raw { text } => {
+            let code = utf8(batch.text[text.start..text.end]).trim().clone()
+            w.add(blocks.Node { kind: .Code, code, lang: "html" })
+        }
+        .Table { text, layout } => {
+            let tbl = batch.text[text.start..text.end]
+            let cells: Vec<Vec<Vec<blocks.Run>>> = []
+            let head: Vec<Vec<blocks.Run>> = []
+            for c in layout.start..layout.end {
+                let span = batch.columns[c].cell
+                head.push(runs_of(mut inl, tbl[span.start..span.end], true))
+            }
+            let cols = head.len()
+            cells.push(move head)
+            let body = utf8(tbl[std.num.min<u64>(layout.body, tbl.len)..tbl.len])
+            for line in body.lines() {
+                if line.trim().is_empty() { continue }
+                let bytes: [u8] = line
+                let spans: Vec<md.Span> = []
+                md.split_table_row(bytes, mut spans)
+                let row: Vec<Vec<blocks.Run>> = []
+                for c in 0..cols {
+                    if c < spans.len() {
+                        row.push(runs_of(mut inl, bytes[spans[c].start..spans[c].end], true))
+                    } else {
+                        row.push([])
+                    }
+                }
+                cells.push(move row)
+            }
+            w.add(blocks.Node { kind: .Table, cells })
+        }
+    }
+}
+
+/// Parses `src`, which may be a half-received stream: unfinished constructs stay literal text
+/// and an unclosed fence runs to the end.
+pub fn markdown(src: str) -> Vec<blocks.Node> {
+    let w = blocks.Walk {}
+    md.parse_events(src, .Gfm, |batch, mut inl| {
+        for e in batch.events { block_event(mut w, batch, mut inl, e) }
+    })
+    let blocks.Walk { out, .. } = move w
+    move out
+}

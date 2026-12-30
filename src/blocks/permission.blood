@@ -1,0 +1,139 @@
+/// The permission card. Everything the model wrote sits verbatim inside a code area.
+namespace blocks
+
+/// Diff lines a card shows before "n lignes de plus".
+const PREVIEW: u64 = 20
+
+pub fn permission_title(tool: str) -> str {
+    match act(tool) {
+        .Command => "Exécuter une commande"
+        .Write => "Écrire un fichier"
+        .Edit => "Modifier un fichier"
+        .Read => "Lire un fichier"
+        .Search => "Chercher dans des fichiers"
+        .List => "Explorer un dossier"
+        .Web => "Accéder au web"
+        .Todo | .Other => "Utiliser un outil"
+    }
+}
+
+/// The agent's reason on one line: no line breaks, hidden characters made visible, cut short.
+pub fn flat_reason(reason: str) -> str {
+    one_line(reason.replace("\r\n", " ").replace("\n", " ").replace("\t", " "), 200)
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = [line.clone() for line in text.replace("\r\n", "\n").split("\n")]
+    // A final line break is not one more line.
+    if text.ends_with("\n") { out.truncate(out.len() - 1) }
+    move out
+}
+
+/// The change an edit asks for, as diff rows: removed lines, then added lines.
+pub fn asked_rows(input: blocks.ToolInput) -> Vec<blocks.Row> {
+    let out: Vec<blocks.Row> = []
+    let new = if input.new.is_empty() { input.content.clone() } else { input.new.clone() }
+    if !input.old.is_empty() {
+        for line in lines_of(input.old) { out.push(blocks.Row { kind: .Del, old: 0, new: 0, text: line.clone() }) }
+    }
+    if !new.is_empty() {
+        for line in lines_of(new) { out.push(blocks.Row { kind: .Add, old: 0, new: 0, text: line.clone() }) }
+    }
+    out
+}
+
+/// What the diff says about itself (lines starting with `\`), such as a preview cut short.
+pub fn diff_notes(patch: str) -> str {
+    let out = ""
+    for line in patch.split("\n") {
+        if !line.starts_with("\\ ") || line.starts_with("\\ No newline") { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(line[2..].trim())
+    }
+    out
+}
+
+fn warning(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, text: str) {
+    let warn = framed(mut v, p.warn_bg, p.warn_border, 12.0)
+    v.row(key, ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0), style: warn }) { mut v =>
+        icon(mut v, "i", "exclamationmark.triangle", p.warn_text, 13.0)
+        say(mut v, "t", text, p.warn_text, 13.0, ui.FACE_SEMIBOLD)
+    }
+}
+
+/// A verbatim area for one field, when there is something in it.
+fn field(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: str, text: str, width: f32) -> bool {
+    if text.is_empty() { return false }
+    plain_area(mut v, key, p, title, visible_strict(text), width, p.fg, false)
+    true
+}
+
+fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.Ask, width: f32) {
+    let got = tool_input(ask.tool, ask.input)
+    let kind = act(ask.tool)
+    let inner = width - 34.0
+    v.row("h", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        let tile = boxed(mut v, p.field, 12.0)
+        v.col("i", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: tile }) { mut v =>
+            icon(mut v, "s", if kind is .Command { "terminal" } else if kind is .Edit || kind is .Write { "pencil" } else if kind is .Web { "globe" } else { "lock" }, p.fg, 15.0)
+        }
+        v.col("t", ui.Box {}) { mut v =>
+            say(mut v, "a", permission_title(ask.tool), p.fg, 14.5, ui.FACE_SEMIBOLD)
+            say(mut v, "b", "L’agent demande votre autorisation · ${one_line(ask.tool, 40)}", p.muted_fg, 12.0, ui.FACE_REGULAR)
+        }
+    }
+    if ask.outside { warning(mut v, "w", p, "Touche à un fichier protégé ou hors du projet") }
+    if !ask.reason.trim().is_empty() {
+        let st = v.style(ui.Style { color: .Some(p.muted_fg), font: ui.Font { size_pt: 13.0, line_height: 20.0 } })
+        v.text("why", "Motif annoncé par l’agent : ${flat_reason(ask.reason)}", st)
+    }
+    let shown = field(mut v, "cmd", p, "Commande", got.command, inner)
+    if field(mut v, "path", p, "Fichier", got.path, inner) { shown = true }
+    if field(mut v, "pattern", p, "Recherche", got.pattern, inner) { shown = true }
+    if field(mut v, "options", p, "Options", got.options, inner) { shown = true }
+    if ask.target != got.path {
+        let _ = field(mut v, "target", p, if kind is .Command { "Dossier d’exécution" } else { "Chemin réel" }, ask.target, inner)
+    }
+    let all = "ask/${ask.request}/all"
+    let open = c.open.contains(all)
+    let cap = if open { std.u64.MAX } else { PREVIEW }
+    let hidden: u64 = 0
+    let note = visible(diff_notes(ask.diff))
+    let cut = !note.is_empty()
+    if cut { warning(mut v, "cut", p, note) }
+    let rows = asked_rows(got)
+    if !ask.diff.is_empty() {
+        hidden = diff_preview(mut v, "diff", p, ask.diff, inner, cap)
+        shown = true
+    } else if rows.len() > 0 {
+        let frame = framed(mut v, p.code_bg, p.border, 12.0)
+        v.col("diff", ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 6.0, right: 1.0, bottom: 6.0 } }) { mut v =>
+            let take = std.num.min<u64>(rows.len(), cap)
+            let (part, cut) = clip_rows(rows, take, cap)
+            diff_lines(mut v, 0, p, part, 0, take, inner - 2.0)
+            hidden = rows.len() - take + cut
+        }
+        shown = true
+    }
+    if !got.patch.is_empty() {
+        hidden += diff_preview(mut v, "patch", p, got.patch, inner, cap)
+        shown = true
+    }
+    if open || hidden > 0 {
+        let label = if open { "Réduire l’aperçu" } else if hidden == 1 { "1 ligne de plus" } else { "$hidden lignes de plus" }
+        fold_row(mut v, 0, p, open, label, p.muted_fg, "", .ToggleFold(all.clone()))
+    }
+    // Nothing the tool will receive may stay unseen: shown at once when the fields above do not
+    // account for all of it, one click away otherwise.
+    let raw = "ask/${ask.request}/raw"
+    let unfold = got.extra || !shown || cut
+    if !unfold { fold_row(mut v, 1, p, c.open.contains(raw), "Paramètres complets", p.muted_fg, "", .ToggleFold(raw.clone())) }
+    if unfold || c.open.contains(raw) { plain_area(mut v, "raw", p, "Paramètres complets", visible_strict(ask.input), inner, p.fg, false) }
+    v.row("b", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+        button(mut v, "no", "Refuser", p, .Ghost, .Answer { request: ask.request.clone(), allow: false, always: false })
+        // The engines ask again every time for an outside target; and a change that is not
+        // shown whole is not one to approve in advance.
+        if !ask.outside && !cut { button(mut v, "always", "Toujours autoriser", p, .Outline, .Answer { request: ask.request.clone(), allow: true, always: true }) }
+        button(mut v, "yes", "Autoriser", p, .Ink, .Answer { request: ask.request.clone(), allow: true, always: false })
+    }
+}

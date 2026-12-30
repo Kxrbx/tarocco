@@ -1,0 +1,781 @@
+// Draws the window: sidebar, header, thread, composer and popups.
+namespace app
+
+const SIDEBAR: f32 = 256.0
+const COLUMN: f32 = 704.0
+const LINE: f32 = 24.0
+
+pub fn composer_id() -> ui.Id {
+    ui.key("app").child("main").child("content").child("dock").child("col").child("card").child("input")
+}
+
+pub fn panel_id() -> ui.Id { ui.key("app").child("veil").child("panel") }
+
+pub fn thread_id() -> ui.Id { ui.key("app").child("main").child("content").child("thread") }
+
+pub fn thread_end_id() -> ui.Id { app.thread_id().child("wrap").child("col").child("end") }
+
+/// The title field of the thread being renamed.
+pub fn rename_id(thread: str) -> ui.Id {
+    ui.key("app").child("main").child("side").child("list").child("groups").child("edit-$thread").child("name")
+}
+
+pub fn from_block(move m: blocks.Msg) -> app.Msg { .B(m) }
+
+// ---- Small pieces -------------------------------------------------------------------------
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+fn ink(mut v: ui.View<app.Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: font(size, face) })
+}
+
+fn say(mut v: ui.View<app.Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    let st = ink(mut v, color, size, face)
+    v.text(key, text, st)
+}
+
+/// `text` cut with "…" so that it fits `width`.
+fn fit(mut v: ui.View<app.Msg>, text: str, width: f32, f: ui.Font) -> str {
+    if v.measure_text(text, f) <= width { return text.clone() }
+    let end = text.len
+    while end > 0 {
+        end = ui.doc.boundary(text, end - 1, .Before)
+        let cut = text[0..end].clone()
+        cut.push("…")
+        if v.measure_text(cut, f) <= width { return cut }
+    }
+    "…"
+}
+
+fn filled(mut v: ui.View<app.Msg>, color: ui.Color, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color), radius })
+}
+
+fn hline(mut v: ui.View<app.Msg>, key: str, color: ui.Color) {
+    let st = filled(mut v, color, 0.0)
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+fn icon(mut v: ui.View<app.Msg>, key: str, name: str, color: ui.Color, size: f32) {
+    v.icon(key, name, ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color { color } })
+}
+
+/// A square button showing one icon; `label` is its accessible name.
+fn icon_button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str, label: str, size: f32, move msg: app.Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        icon(mut v, "i", name, t.muted_fg, 16.0)
+    }
+}
+
+/// A text button: `solid` is the ink button, otherwise a quiet outlined one.
+fn button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, move msg: app.Msg) {
+    let st = if solid {
+        v.style(ui.Style { bg: .Some(t.primary), hover_bg: .Some(ui.Color.over_srgb(t.primary, t.bg, 0.15)), radius: 8.0 })
+    } else {
+        v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.hover), radius: 8.0 })
+    }
+    let f = font(14.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(label, f) + 24.0
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        say(mut v, "t", label, if solid { t.primary_fg } else { t.fg }, 14.0, ui.FACE_MEDIUM)
+    }
+}
+
+/// A full-width row of a menu or of the sidebar.
+fn item(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, symbol: str, label: str, on: bool, move msg: app.Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0, hover_bg: .Some(t.hover)
+        bg: if on { .Some(t.hover) } else { .None }
+    })
+    v.row(key, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        if !symbol.is_empty() { icon(mut v, "i", symbol, t.muted_fg, 14.0) }
+        say(mut v, "t", label, t.fg, 14.0, ui.FACE_REGULAR)
+    }
+}
+
+// ---- Our own text areas -------------------------------------------------------------------
+
+/// Where the caret can stop in one drawn line, with the x of each stop.
+struct Stop { at: u64, x: f32 }
+
+fn stops(mut v: ui.View<app.Msg>, text: str, line: app.Line, f: ui.Font) -> Vec<Stop> {
+    let out: Vec<Stop> = [Stop { at: line.start, x: 0.0 }]
+    let at = line.start
+    while at < line.end {
+        at = ui.doc.boundary(text, at + 1, .After)
+        out.push(Stop { at, x: v.measure_text(text[line.start..at].clone(), f) })
+    }
+    out
+}
+
+fn nearest(line: Vec<Stop>, x: f32) -> u64 {
+    let best: u64 = 0
+    let dist: f32 = 1000000.0
+    for s in line {
+        let d = std.f32.abs(s.x - x)
+        if d < dist {
+            dist = d
+            best = s.at
+        }
+    }
+    best
+}
+
+fn x_of(line: Vec<Stop>, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for s in line { if s.at <= at { x = s.x } }
+    x
+}
+
+struct Layout {
+    lines: Vec<app.Line>
+    stops: Vec<Vec<Stop>>
+    first: u64
+    caret: u64
+}
+
+fn input_reply(ev: ui.InputEvent, field: app.Field, l: Layout) -> ui.Reply<app.Msg> {
+    let cmd = ev.mods.cmd || ev.mods.ctrl
+    let shift = ev.mods.shift
+    let row = app.line_of(l.lines, l.caret)
+    let op: app.Op = match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            let below = std.num.max<f32>(0.0, (ev.y - 4.0) / LINE).to_u64()
+            let at = std.num.min<u64>(l.first + below, l.lines.len() - 1) - l.first
+            if clicks >= 3 { .SelectAll } else { .Place { at: nearest(l.stops[at], ev.x - 10.0), extend: shift } }
+        }
+        .Text { text } => .Insert(text.clone())
+        .Composing { text, .. } => .Compose(text.clone())
+        .Focus => .Focus(true)
+        .Blur => .Focus(false)
+        .Key { key, .. } => match key {
+            .Enter => if shift { .Insert("\n") } else if cmd { return .Pass } else { .Submit }
+            .Space => if cmd { return .Pass } else { .Insert(" ") }
+            .Backspace => .Delete { forward: false, word: cmd }
+            .Delete => .Delete { forward: true, word: cmd }
+            .Left => .Step { right: false, word: cmd, extend: shift }
+            .Right => .Step { right: true, word: cmd, extend: shift }
+            .Home => .Place { at: l.lines[row].start, extend: shift }
+            .End => .Place { at: l.lines[row].end, extend: shift }
+            .Up | .Down => {
+                // Only the drawn lines have measured stops; elsewhere go to the line's start.
+                let to = if key is .Up { if row == 0 { 0 } else { row - 1 } } else { std.num.min<u64>(row + 1, l.lines.len() - 1) }
+                let x = if row >= l.first && row - l.first < l.stops.len() { x_of(l.stops[row - l.first], l.caret) } else { 0.0 }
+                let at = if to >= l.first && to - l.first < l.stops.len() { nearest(l.stops[to - l.first], x) } else { l.lines[to].start }
+                .Place { at, extend: shift }
+            }
+            .Char { ch } => {
+                if !cmd || ev.mods.opt || shift { return .Pass }
+                if ch == 'a' || ch == 'A' { .SelectAll }
+                else if ch == 'c' || ch == 'C' { .Copy }
+                else if ch == 'x' || ch == 'X' { .Cut }
+                else if ch == 'v' || ch == 'V' { .Paste }
+                else if ch == 'z' || ch == 'Z' { .Undo }
+                else { return .Pass }
+            }
+            _ => return .Pass
+        }
+        _ => return .Pass
+    }
+    .Send(.Input { field, op })
+}
+
+/// One run of text of a line, on a highlight when selected.
+fn run(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, selected: bool, f: ui.Font) {
+    if text.is_empty() { return }
+    let st = v.style(ui.Style { color: .Some(t.fg), font: f })
+    let w = v.measure_text(text, f)
+    if !selected { v.text_box(key, text, .Fixed { pt: w }, .Hug, st) }
+    else {
+        // `pkg/ui` paints no background behind text: the highlight is a box around the run.
+        let mark = filled(mut v, t.selection, 2.0)
+        v.row(key, ui.Box { w: .Fixed { pt: w }, style: mark }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Hug, st) }
+    }
+}
+
+/// An editable text area of up to `rows` lines, `width` wide.
+fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, focused: bool, hint: str, width: f32, rows: u64, size: f32) {
+    let f = font(size, ui.FACE_REGULAR)
+    // A key is drawn as dots, its caret always at the end.
+    let secret = field != .Composer
+    let shown = if secret { std.text.repeat("•", std.num.min<u64>(std.text.char_count(e.text), 40)) } else { e.text.clone() }
+    let caret = if secret { shown.len } else { e.caret }
+    let lines = app.wrap(shown, width - 24.0, { piece => v.measure_text(piece, f) })
+    let row = app.line_of(lines, caret)
+    let count = std.num.min<u64>(lines.len(), rows)
+    let first = if row >= count { row + 1 - count } else { 0 }
+    let drawn: Vec<Vec<Stop>> = []
+    for i in first..first + count { drawn.push(stops(mut v, shown, lines[i], f)) }
+    let lo = if secret { 0 } else { e.low() }
+    let hi = if secret { if e.caret != e.anchor { shown.len } else { 0 } } else { e.high() }
+    let height = std.num.max<f32>(40.0, count.to_f32() * LINE + 8.0)
+    let pad = (height - count.to_f32() * LINE) / 2.0
+    v.col(key, ui.Box { h: .Fixed { pt: height }, pad: ui.Insets.xy(10.0, pad) }) { mut v =>
+        v.describe_label(hint)
+        for i in first..first + count {
+            let line = lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                let cuts: Vec<u64> = [line.start]
+                for at in [lo, caret, hi] { if at > line.start && at < line.end { cuts.push(at) } }
+                cuts.push(line.end)
+                cuts.sort()
+                let caret_here = i == row && focused
+                let n: u64 = 0
+                for c in 0..cuts.len() {
+                    let at = cuts[c]
+                    if caret_here && at == caret && (c == 0 || cuts[c - 1] != at) {
+                        if !e.compose.is_empty() {
+                            let under = v.style(ui.Style { color: .Some(t.blue), font: f })
+                            v.text("ime", e.compose, under)
+                        }
+                        let bar = filled(mut v, t.fg, 0.0)
+                        v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: size + 4.0 }, style: bar })
+                    }
+                    if c + 1 < cuts.len() {
+                        run(t, mut v, "s$n", shown[at..cuts[c + 1]].clone(), focused && at >= lo && cuts[c + 1] <= hi, f)
+                        n += 1
+                    }
+                }
+                if shown.is_empty() && e.compose.is_empty() {
+                    say(mut v, "hint", hint, t.muted_fg, size, ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+    let layout = Layout { lines: move lines, stops: move drawn, first, caret }
+    v.on_input { move ev => input_reply(ev, field, layout) }
+}
+
+// ---- Sidebar ------------------------------------------------------------------------------
+
+fn search_box(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, value: str, send: |move str| -> app.Msg) {
+    let st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, ui.FACE_REGULAR) })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }, send)
+}
+
+fn thread_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64) {
+    let id = s.threads[i].id.clone()
+    let menu = "row:$id"
+    let rename = "rename:$id"
+    if s.open(rename) {
+        v.row("edit-$id", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg), border: .Some(t.ring), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, ui.FACE_REGULAR) })
+            let owner = id.clone()
+            v.field("name", "Nouveau titre", s.threads[i].title, ui.FieldSpec { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 28.0 }, style: st }, { move title => .B(.RenameThread { id: owner.clone(), title }) })
+            v.on_key(.Enter, ui.Mods {}, .B(.ToggleFold(rename.clone())))
+            icon_button(t, mut v, "ok", "checkmark", "Terminer", 28.0, .B(.ToggleFold(rename.clone())))
+        }
+        return
+    }
+    let active = s.current == id
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if active { .Some(t.hover) } else { .None } })
+    v.row("t-$id", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(.B(.OpenThread(id.clone())))
+        let waiting = s.waiting(id)
+        let live = waiting || s.running(id)
+        if live { say(mut v, "live", "●", if waiting { t.warn_fg } else { t.blue }, 10.0, ui.FACE_REGULAR) }
+        let more = active || s.open(menu) || v.hover_within(v.scope_id())
+        let room: f32 = 220.0 - (if live { 16.0 } else { 0.0 }) - (if more { 32.0 } else { 0.0 })
+        let title = fit(mut v, s.threads[i].title, room, font(13.5, ui.FACE_REGULAR))
+        say(mut v, "title", title, t.fg, 13.5, ui.FACE_REGULAR)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if more {
+            icon_button(t, mut v, "more", "ellipsis", "Actions du fil", 24.0, .B(.ToggleFold(menu.clone())))
+        }
+    }
+    if s.open(menu) {
+        v.col("menu-$id", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            item(t, mut v, "rename", "pencil", "Renommer", false, .B(.ToggleFold(rename.clone())))
+            item(t, mut v, "archive", "tray", if s.threads[i].archived { "Désarchiver" } else { "Archiver" }, false, .B(.ArchiveThread(id.clone())))
+        }
+    }
+}
+
+fn section(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str) {
+    v.col(key, ui.Box { pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+        say(mut v, "n", name, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+    }
+}
+
+fn sidebar(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
+    let st = filled(mut v, t.sidebar, 0.0)
+    v.col("side", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, style: st }) { mut v =>
+        v.col("top", ui.Box { pad: ui.Insets.all(8.0), gap: 4.0 }) { mut v =>
+            item(t, mut v, "new", "square.and.pencil", "Nouveau fil", s.open("app:new"), .B(.ToggleFold("app:new")))
+            if s.open("app:new") {
+                v.col("projects", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                    for i in 0..s.settings.projects.len() {
+                        let cwd = s.settings.projects[i].clone()
+                        item(t, mut v, "p$i", "folder", app.project_name(cwd), false, .B(.NewThread(cwd.clone())))
+                    }
+                    item(t, mut v, "add", "plus", "Ajouter un projet…", false, .B(.AddProject))
+                }
+            }
+            search_box(t, mut v, "search", "Rechercher un fil", s.search, { move q => .B(.SearchThreads(q)) })
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("groups", ui.Box { pad: ui.Insets.xy(8.0, 0.0), gap: 2.0 }) { mut v =>
+                let groups = app.groups(s)
+                let shown: u64 = 0
+                for g in 0..groups.len() {
+                    section(t, mut v, "g$g", groups[g].name)
+                    for i in groups[g].rows {
+                        thread_row(s, t, mut v, i)
+                        shown += 1
+                    }
+                }
+                if !s.search.is_empty() && shown == 0 { section(t, mut v, "none", "Aucun fil trouvé") }
+                if s.settings.projects.is_empty() && s.threads.is_empty() { section(t, mut v, "empty", "Aucun projet pour l'instant") }
+                let old = app.archived(s)
+                if !old.is_empty() {
+                    let open = s.open("app:archived")
+                    item(t, mut v, "archived", if open { "chevron.down" } else { "chevron.right" }, "Archivés (${old.len()})", false, .B(.ToggleFold("app:archived")))
+                    if open { for i in old { thread_row(s, t, mut v, i) } }
+                }
+            }
+        }
+        v.col("foot", ui.Box { pad: ui.Insets.all(8.0), gap: 2.0 }) { mut v =>
+            item(t, mut v, "addproj", "folder", "Ajouter un projet", false, .B(.AddProject))
+            item(t, mut v, "settings", "gearshape", "Réglages", false, .B(.OpenPopup(.Settings)))
+        }
+    }
+    let line = filled(mut v, t.border, 0.0)
+    v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+}
+
+// ---- Header, thread and composer ----------------------------------------------------------
+
+fn tab(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, on: bool, move msg: app.Msg) {
+    let w = v.measure_text(label, font(14.0, ui.FACE_MEDIUM)) + 16.0
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 47.0 }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.spacer("over", .Fill, .Fixed { pt: 14.0 })
+        say(mut v, "t", label, if on { t.fg } else { t.muted_fg }, 14.0, ui.FACE_MEDIUM)
+        v.spacer("under", .Fill, .Fill)
+        let bar = filled(mut v, if on { t.fg } else { t.bg }, 1.0)
+        v.rect("bar", ui.Box { h: .Fixed { pt: 2.0 }, style: bar })
+    }
+}
+
+fn header(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon_button(t, mut v, "side", "line.3.horizontal", "Barre latérale (Ctrl+B)", 28.0, .B(.ToggleSidebar))
+        if s.thread(s.current) is .Some(i) {
+            let title = fit(mut v, s.threads[i].title, std.num.max<f32>(80.0, width - 320.0), font(14.0, ui.FACE_MEDIUM))
+            say(mut v, "title", title, t.fg, 14.0, ui.FACE_MEDIUM)
+            say(mut v, "project", app.project_name(s.threads[i].cwd), t.muted_fg, 11.0, ui.FACE_MONO)
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if s.notice_ticks > 0 { pill(t, mut v, "notice", s.notice) }
+        tab(t, mut v, "chat", "Chat", s.tab == .Chat, .B(.ShowTab(.Chat)))
+        tab(t, mut v, "diff", "Diff", s.tab == .Diff, .B(.ShowTab(.Diff)))
+    }
+    hline(mut v, "headline", t.hairline)
+}
+
+fn welcome(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        app.mark(mut v, 48.0)
+        say(mut v, "h", "Que voulez-vous faire ?", t.fg, 24.0, ui.FACE_MEDIUM)
+        if s.settings.projects.is_empty() && s.thread(s.current) is .None {
+            say(mut v, "p", "Ajoutez le dossier d'un projet pour commencer.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+            button(t, mut v, "add", "Ajouter un projet", true, .B(.AddProject))
+        } else {
+            say(mut v, "p", "Écrivez votre demande ci-dessous. Ctrl+K ouvre les commandes.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+        }
+    }
+}
+
+fn banner(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
+    let st = v.style(ui.Style { bg: .Some(t.warn_bg), border: .Some(t.warn_border), border_w: 1.0, radius: 8.0 })
+    v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        icon(mut v, "i", "exclamationmark.triangle", t.warn_fg, 16.0)
+        let body = ink(mut v, t.warn_fg, 14.0, ui.FACE_REGULAR)
+        let f = font(12.0, ui.FACE_MEDIUM)
+        let copy = v.measure_text("Copier", f) + 16.0
+        v.text_box("t", text, .Fixed { pt: width - 62.0 - copy }, .Hug, body)
+        let quiet = v.style(ui.Style { color: .Some(t.warn_fg), hover_bg: .Some(t.warn_border), radius: 6.0, font: f, pad: ui.Insets.xy(8.0, 3.0) })
+        v.button_box("copy", "Copier", .Fixed { pt: copy }, .Fixed { pt: 22.0 }, quiet, .B(.Copy(text.clone())))
+    }
+}
+
+fn thread_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64, width: f32) {
+    let column = std.num.min<f32>(blocks.column_width(v.width()), width - 32.0)
+    let running = s.running(s.current)
+    let count = s.threads[i].messages.len()
+    let ctx = blocks.Ctx { dark: t.dark, open: s.folds.clone(), streaming: false }
+    let live = blocks.Ctx { dark: t.dark, open: s.folds.clone(), streaming: running }
+    v.scroll("thread", ui.Box { h: .Fill }) { mut v =>
+        v.col("wrap", ui.Box { align: .Center, pad: ui.Insets { left: 16.0, top: 24.0, right: 16.0, bottom: 40.0 } }) { mut v =>
+            v.col("col", ui.Box { w: .Fixed { pt: column }, gap: 24.0 }) { mut v =>
+                for m in 0..count {
+                    let last = m + 1 == count && s.threads[i].messages[m].role == .Assistant
+                    v.scope("m$m", app.from_block) { mut c =>
+                        blocks.message(if last { live } else { ctx }, mut c, "m$m", s.threads[i].messages[m])
+                    }
+                }
+                for a in 0..s.asks.len() {
+                    if s.asks[a].thread == s.current {
+                        v.scope("ask$a", app.from_block) { mut c =>
+                            blocks.permission(ctx, mut c, blocks.Ask {
+                                request: card_key(s.asks[a]), tool: s.asks[a].tool.clone()
+                                input: s.asks[a].input.clone(), reason: s.asks[a].reason.clone()
+                                target: s.asks[a].target.clone(), outside: s.asks[a].outside, diff: s.asks[a].diff.clone()
+                            })
+                        }
+                    }
+                }
+                if s.errors.lookup(s.current) is .Some(error) { banner(t, mut v, "error", error, column) }
+                // Until the reply starts; from then on `blocks` draws its own indicator.
+                if running && count > 0 && s.threads[i].messages[count - 1].role == .User { say(mut v, "working", "●", t.blue, 14.0, ui.FACE_REGULAR) }
+                v.rect("end", ui.Box { h: .Fixed { pt: 1.0 } })
+            }
+        }
+    }
+}
+
+fn diff_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    let vw = v.width()
+    v.scroll("changes", ui.Box { h: .Fill }) { mut v =>
+        v.col("wrap", ui.Box { align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("col", ui.Box { w: .Fixed { pt: std.num.min<f32>(blocks.diff_width(vw), width - 32.0) }, gap: 12.0 }) { mut v =>
+                if !s.diff_error.is_empty() { banner(t, mut v, "refused", s.diff_error, std.num.min<f32>(blocks.diff_width(vw), width - 32.0)) }
+                if s.untrusted {
+                    let wide = std.num.min<f32>(blocks.diff_width(vw), width - 32.0)
+                    banner(t, mut v, "untrusted", "Ce projet n'est pas encore approuvé. Son diff reste masqué tant que vous ne lui faites pas confiance.", wide)
+                    let ink_button = v.style(ui.Style { bg: .Some(t.primary), color: .Some(t.primary_fg), radius: 8.0, font: font(13.0, ui.FACE_MEDIUM) })
+                    let button_w = v.measure_text("Approuver le projet…", font(13.0, ui.FACE_MEDIUM)) + 28.0
+                    v.button_box("trust", "Approuver le projet…", .Fixed { pt: button_w }, .Fixed { pt: 32.0 }, ink_button, .B(.OpenPopup(.Trust)))
+                } else if s.diff.is_empty() && !s.diff_problem.is_empty() {
+                    banner(t, mut v, "problem", s.diff_problem, std.num.min<f32>(blocks.diff_width(vw), width - 32.0))
+                } else if s.diff.is_empty() {
+                    say(mut v, "none", "Aucune modification dans ce projet.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+                } else {
+                    let ctx = blocks.Ctx { dark: t.dark, open: s.folds.clone(), streaming: false }
+                    v.scope("review", app.from_block) { mut c => blocks.diff_review(ctx, mut c, "diff", s.diff) }
+                }
+            }
+        }
+    }
+}
+
+fn picker(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, move msg: app.Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+    let w = v.measure_text(label, font(12.0, ui.FACE_MEDIUM)) + 38.0
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        say(mut v, "t", label, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+        icon(mut v, "i", "chevron.down", t.muted_fg, 10.0)
+    }
+}
+
+/// A small read-only badge.
+fn pill(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str) {
+    let st = filled(mut v, t.muted, 12.0)
+    let w = v.measure_text(label, font(11.0, ui.FACE_MONO)) + 20.0
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_label(label)
+        say(mut v, "t", label, t.muted_fg, 11.0, ui.FACE_MONO)
+    }
+}
+
+fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    let column = std.num.min<f32>(COLUMN, width - 32.0)
+    v.col("dock", ui.Box { align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        v.col("col", ui.Box { w: .Fixed { pt: column }, gap: 8.0 }) { mut v =>
+            let stat = app.diff_stat(s.diff)
+            if stat.files > 0 && s.tab == .Chat {
+                let st = v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.hover), radius: 8.0 })
+                let label = if stat.files == 1 { "1 fichier modifié" } else { "${stat.files} fichiers modifiés" }
+                let added = "+${stat.added}"
+                let removed = "−${stat.removed}"
+                let mono = font(11.0, ui.FACE_MONO)
+                let w = v.measure_text(label, font(13.0, ui.FACE_REGULAR)) + v.measure_text(added, mono) + v.measure_text(removed, mono) + 40.0
+                v.row("changes", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+                    v.on_click(.B(.ShowTab(.Diff)))
+                    say(mut v, "t", label, t.fg, 13.0, ui.FACE_REGULAR)
+                    say(mut v, "add", added, t.add, 11.0, ui.FACE_MONO)
+                    say(mut v, "del", removed, t.del, 11.0, ui.FACE_MONO)
+                }
+            }
+            let focused = s.focus == .Some(.Composer)
+            let card = v.style(ui.Style { bg: .Some(t.composer), border: .Some(if focused { t.focus } else { t.border }), border_w: 1.0, radius: 16.0 })
+            v.col("card", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0), style: card }) { mut v =>
+                text_area(t, mut v, "input", s.composer, .Composer, focused, "Envoyez un message…", column - 16.0, 8, 15.0)
+                v.row("actions", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    let (provider, model) = app.current_model(s)
+                    picker(t, mut v, "model", app.model_name(s, provider, model), .B(.OpenPopup(.Models)))
+                    picker(t, mut v, "mode", app.mode_name(s.mode(s.current)), .B(.OpenPopup(.Modes)))
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    if s.usage.lookup(s.current) is .Some(used) { pill(t, mut v, "usage", app.usage_label(used, app.context_window(s))) }
+                    let running = s.running(s.current)
+                    let empty = s.composer.text.trim().is_empty()
+                    let st = v.style(ui.Style {
+                        bg: .Some(t.primary), radius: 16.0
+                        opacity: if empty && !running { 0.4 } else { 1.0 }
+                    })
+                    v.row("send", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                        v.on_click(.B(if running { .Stop } else { .Send }))
+                        v.describe_label(if running { "Arrêter la réponse" } else { "Envoyer" })
+                        icon(mut v, "i", if running { "stop.fill" } else { "arrow.up" }, t.primary_fg, 14.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Popups -------------------------------------------------------------------------------
+
+fn models_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
+    let (provider, model) = app.current_model(s)
+    let list = app.all_models(s)
+    v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min<f32>(360.0, list.len().to_f32() * 32.0 + 72.0) } }) { mut v =>
+        v.col("items", ui.Box {}) { mut v =>
+            for p in [contract.Provider.Claude, contract.Provider.OpenCodeGo, contract.Provider.OpenGateway] {
+                let any = false
+                for m in list { if m.provider == p { any = true } }
+                if !any { continue }
+                let name = app.provider_name(p)
+                section(t, mut v, "s-$name", name)
+                for m in list {
+                    if m.provider != p { continue }
+                    let on = p == provider && m.id == model
+                    let label = fit(mut v, m.name, 230.0, font(14.0, ui.FACE_REGULAR))
+                    item(t, mut v, "m-$name-${m.id}", if on { "checkmark" } else { "" }, label, on, .B(.PickModel { provider: p, id: m.id.clone() }))
+                }
+            }
+        }
+    }
+}
+
+fn modes_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
+    let i: u64 = 0
+    for p in [
+        (contract.Mode.Manual, "Manuel", "Demande avant chaque écriture et commande"),
+        (contract.Mode.AcceptEdits, "Accepter les modifications", "Écrit dans le projet sans demander"),
+        (contract.Mode.Plan, "Plan", "Lit et propose, sans rien modifier"),
+    ] {
+        let on = s.mode(s.current) == p.0
+        let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None } })
+        v.col("mode$i", ui.Box { gap: 2.0, pad: ui.Insets.xy(10.0, 8.0), style: st }) { mut v =>
+            v.on_click(.B(.PickMode(p.0)))
+            say(mut v, "n", p.1, t.fg, 14.0, ui.FACE_MEDIUM)
+            say(mut v, "d", p.2, t.muted_fg, 12.0, ui.FACE_REGULAR)
+        }
+        i += 1
+    }
+}
+
+fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    v.col("head", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+        search_box(t, mut v, "q", "Tapez une commande", s.palette, { move q => .B(.PaletteQuery(q)) })
+        v.on_key(.Up, ui.Mods {}, .Arrow(false))
+        v.on_key(.Down, ui.Mods {}, .Arrow(true))
+        v.on_key(.Enter, ui.Mods {}, .B(.PaletteRun(s.palette_ix)))
+    }
+    hline(mut v, "line", t.hairline)
+    let list = app.commands(s)
+    v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+        for i in 0..list.len() {
+            let on = i == s.palette_ix
+            let st = v.style(ui.Style { radius: 10.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None } })
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                v.on_click(.B(.PaletteRun(i)))
+                let label = fit(mut v, list[i].label, width - 180.0, font(13.5, ui.FACE_REGULAR))
+                say(mut v, "l", label, t.fg, 13.5, ui.FACE_REGULAR)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                say(mut v, "k", list[i].keys, t.muted_fg, 11.0, ui.FACE_MONO)
+            }
+        }
+        if list.is_empty() { section(t, mut v, "none", "Aucune commande ne correspond") }
+    }
+}
+
+fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, field: app.Field, saved: bool, width: f32) {
+    let e = if field == .GoKey { s.go_key.clone() } else { s.gateway_key.clone() }
+    let provider: contract.Provider = if field == .GoKey { .OpenCodeGo } else { .OpenGateway }
+    let focused = s.focus == .Some(field)
+    let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
+    let hint = if saved { "Clé enregistrée, collez-en une autre pour la remplacer" } else { "Collez votre clé API" }
+    v.col("$key-box", ui.Box { style: box }) { mut v =>
+        text_area(t, mut v, key, e, field, focused, hint, width, 1, 14.0)
+    }
+    v.row("$key-save", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        button(t, mut v, "save", "Enregistrer la clé", false, .B(.SaveKey(provider)))
+        if saved { button(t, mut v, "remove", "Supprimer la clé", false, .B(.RemoveKey(provider))) }
+        if s.saved == key { say(mut v, "ok", "Clé enregistrée", t.add, 12.0, ui.FACE_REGULAR) }
+        if s.saved == "-$key" { say(mut v, "gone", "Clé supprimée", t.muted_fg, 12.0, ui.FACE_REGULAR) }
+        if s.saved == "!$key" { say(mut v, "ko", "La clé n'a pas pu être enregistrée.", t.destructive, 12.0, ui.FACE_REGULAR) }
+    }
+}
+
+fn status(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str, state: str, good: bool) {
+    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        say(mut v, "n", name, t.fg, 14.0, ui.FACE_SEMIBOLD)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        say(mut v, "d", "●", if good { t.add } else { t.muted_fg }, 9.0, ui.FACE_REGULAR)
+        say(mut v, "s", state, t.muted_fg, 12.0, ui.FACE_REGULAR)
+    }
+}
+
+fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, height: f32) {
+    v.row("title", ui.Box { align: .Center, pad: ui.Insets { left: 20.0, top: 12.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+        say(mut v, "t", "Réglages", t.fg, 16.0, ui.FACE_MEDIUM)
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        icon_button(t, mut v, "close", "xmark", "Fermer", 28.0, .B(.ClosePopup))
+    }
+    let inner = width - 40.0
+    v.scroll("body", ui.Box { h: .Fixed { pt: std.num.min<f32>(500.0, height - 140.0) } }) { mut v =>
+        v.col("sections", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 8.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+            let claude = if s.claude == 1 { "Connecté" } else if s.claude == 2 { "Non connecté" } else { "Vérification…" }
+            status(t, mut v, "claude", "Claude", claude, s.claude == 1)
+            button(t, mut v, "signin", "Se connecter", s.claude != 1, .B(.SignInClaude))
+            hline(mut v, "l1", t.hairline)
+            status(t, mut v, "go", "OpenCode Go", if s.has_go { "Clé enregistrée" } else { "Aucune clé" }, s.has_go)
+            key_field(s, t, mut v, "gokey", .GoKey, s.has_go, inner)
+            hline(mut v, "l2", t.hairline)
+            status(t, mut v, "gw", "Open Gateway", if s.has_gateway { "Clé enregistrée" } else { "Aucune clé" }, s.has_gateway)
+            say(mut v, "urll", "Adresse", t.muted_fg, 12.0, ui.FACE_REGULAR)
+            search_box(t, mut v, "url", "Adresse d'Open Gateway", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
+            if !app.valid_base_url(s.settings.gateway_url) {
+                say(mut v, "bad", "Adresse refusée : il faut https:// (http seulement pour localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+            }
+            key_field(s, t, mut v, "gwkey", .GatewayKey, s.has_gateway, inner)
+            hline(mut v, "l3", t.hairline)
+            say(mut v, "themel", "Thème", t.fg, 14.0, ui.FACE_SEMIBOLD)
+            v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
+                button(t, mut v, "system", "Système", s.settings.theme == "system", .B(.SetTheme(.System)))
+                button(t, mut v, "light", "Clair", s.settings.theme == "light", .B(.SetTheme(.Light)))
+                button(t, mut v, "dark", "Sombre", s.settings.theme == "dark", .B(.SetTheme(.Dark)))
+            }
+        }
+    }
+}
+
+/// A button of a dialog, with a ring while it has the keyboard: `pkg/ui` draws none by itself
+/// after a click.
+fn dialog_button(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, field: app.Field, move msg: app.Msg) {
+    let f = font(14.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(label, f) + 28.0
+    let st = v.style(ui.Style {
+        bg: .Some(if solid { t.primary } else { t.field }), hover_bg: .Some(if solid { t.primary } else { t.hover })
+        color: .Some(if solid { t.primary_fg } else { t.fg }), radius: 8.0, font: f, pad: ui.Insets.xy(12.0, 6.0)
+        border: if s.focus == .Some(field) { .Some(t.blue) } else { .None }
+        border_w: if s.focus == .Some(field) { 2.0 } else { 0.0 }
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 32.0 }, st, move msg)
+    v.on_input { move ev => match ev.kind {
+        .Focus => .Send(.Input { field, op: .Focus(true) })
+        .Blur => .Send(.Input { field, op: .Focus(false) })
+        _ => .Pass
+    } }
+}
+
+/// Title, a path or file name in a code box, the explanation, then "Annuler" and the action.
+fn confirm_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, title: str, path: str, why: str, action: str, move msg: app.Msg) {
+    let inner = width - 40.0
+    let mono = font(12.0, ui.FACE_MONO)
+    let lines = app.wrap_path(path, inner - 24.0, { piece => v.measure_text(piece, mono) })
+    v.col("head", ui.Box { gap: 12.0, pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 0.0 } }) { mut v =>
+        say(mut v, "t", title, t.fg, 16.0, ui.FACE_MEDIUM)
+        let code = filled(mut v, t.muted, 8.0)
+        v.col("path", ui.Box { pad: ui.Insets.all(12.0), gap: 2.0, style: code }) { mut v =>
+            for i in 0..lines.len() { say(mut v, "l$i", path[lines[i].start..lines[i].end].clone(), t.fg, 12.0, ui.FACE_MONO) }
+        }
+        let body = ink(mut v, t.muted_fg, 14.0, ui.FACE_REGULAR)
+        v.text_box("why", why, .Fixed { pt: inner }, .Hug, body)
+    }
+    v.row("actions", ui.Box { justify: .End, gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        dialog_button(s, t, mut v, "cancel", "Annuler", false, .Cancel, .B(.ClosePopup))
+        dialog_button(s, t, mut v, "confirm", action, true, .Confirm, move msg)
+    }
+}
+
+fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) {
+    let vp = ui.Size { w: v.width(), h: v.height() }
+    let side: f32 = if s.sidebar { SIDEBAR + 1.0 } else { 0.0 }
+    let content = vp.w - side
+    let menu = p == .Models || p == .Modes
+    // Menus sit just above the composer; dialogs are centred under a veil.
+    let left = side + std.num.max<f32>(16.0, (content - COLUMN) / 2.0) + 8.0
+    let lines = app.wrap(s.composer.text, std.num.min<f32>(COLUMN, content - 32.0) - 40.0, { piece => v.measure_text(piece, font(15.0, ui.FACE_REGULAR)) }).len()
+    let above = 72.0 + std.num.max<f32>(40.0, std.num.min<u64>(lines, 8).to_f32() * LINE + 8.0)
+    let width: f32 = if menu { if p == .Models { 288.0 } else { 320.0 } } else if p == .Palette { 560.0 } else { 440.0 }
+    let veil = v.style(ui.Style { overlay: true, bg: .Some(if menu { ui.Color.from_rgb(0x000000, 0.0) } else { ui.Color.from_rgb(0x000000, 0.35) }) })
+    let pad = if menu { ui.Insets { left, top: 0.0, right: 0.0, bottom: above } }
+        else if p == .Palette { ui.Insets { left: 0.0, top: vp.h * 0.18, right: 0.0, bottom: 0.0 } }
+        else { ui.Insets.zero() }
+    v.col("veil", ui.Box {
+        w: .Fill, h: .Fill, style: veil, pad
+        align: if menu { .Start } else { .Center }
+        justify: if menu { .End } else if p == .Palette { .Start } else { .Center }
+    }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: if p == .Palette { 20.0 } else { 12.0 } })
+        let inner = if menu { ui.Insets.all(6.0) } else { ui.Insets.zero() }
+        v.col("panel", ui.Box { w: .Fixed { pt: width }, pad: inner, style: panel }) { mut v =>
+            match p {
+                .Models => models_panel(s, t, mut v)
+                .Modes => modes_panel(s, t, mut v)
+                .Palette => palette_panel(s, t, mut v, width)
+                .Settings => settings_panel(s, t, mut v, width, vp.h)
+                // Before the first engine starts in a folder: its own settings can run things on this PC.
+                .Trust => confirm_panel(s, t, mut v, width, "Faire confiance à ce projet ?", blocks.visible(s.trust),
+                    "Les réglages d'agent de ce projet, ses hooks et les commandes qu'il autorise peuvent s'exécuter sur ce PC. Ne continuez que si vous savez d'où vient ce dossier.",
+                    "Faire confiance", .B(.TrustProject(s.trust.clone())))
+                .ConfirmRevert => if s.revert is .Some(r) {
+                    confirm_panel(s, t, mut v, width, "Supprimer ce fichier ?", blocks.visible(r.file),
+                        "Git ne suit pas encore ce fichier : annuler ce changement le supprime. Une copie est gardée dans %APPDATA%\\BloodAgent\\trash.",
+                        "Supprimer le fichier", .B(.ConfirmRevert))
+                }
+            }
+        }
+        // Clicks inside the panel stop here instead of closing it.
+        v.on_input { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+        // Declared here too: a modal popup hides the window's own shortcuts.
+        v.key(.Escape, ui.Mods {}, .Escape)
+    }
+    v.on_click(.B(.ClosePopup))
+}
+
+pub fn view(s: app.State, mut v: ui.View<app.Msg>) {
+    let t = app.tokens(s.dark())
+    // `width()`, not `vp()`: a resize must rebuild the fixed widths below.
+    let side: f32 = if s.sidebar { SIDEBAR + 1.0 } else { 0.0 }
+    let width = v.width() - side
+    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg) })
+    v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.sidebar { sidebar(s, t, mut v) }
+            v.col("content", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+                header(s, t, mut v, width)
+                match s.tab {
+                    .Chat => match s.thread(s.current) {
+                        .Some(i) if !s.threads[i].messages.is_empty() => thread_view(s, t, mut v, i, width)
+                        _ => welcome(s, t, mut v)
+                    }
+                    .Diff => diff_view(s, t, mut v, width)
+                }
+                composer(s, t, mut v, width)
+            }
+        }
+        if s.popup is .Some(p) { popup(s, t, mut v, p) }
+    }
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .B(.OpenPopup(.Palette)))
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .B(.ToggleFold("app:new")))
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .B(.ToggleSidebar))
+    let d: Vec<u32> = ['d', 'D']
+    let i: Vec<u32> = ['i', 'I']
+    let m: Vec<u32> = ['m', 'M']
+    for ch in d { v.key(ui.KeyIn.Char { ch }, ui.Mods { cmd: true, shift: true }, .B(.ShowTab(if s.tab == .Diff { .Chat } else { .Diff }))) }
+    for ch in i { v.key(ui.KeyIn.Char { ch }, ui.Mods { cmd: true, shift: true }, .B(.OpenPopup(.Models))) }
+    for ch in m { v.key(ui.KeyIn.Char { ch }, ui.Mods { cmd: true, shift: true }, .B(.OpenPopup(.Modes))) }
+    v.key(.Escape, ui.Mods {}, .Escape)
+}

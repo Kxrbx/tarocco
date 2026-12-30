@@ -1,0 +1,94 @@
+// URL and header validation, and one cancellable HTTP exchange over the WinHTTP shim (http.c).
+namespace llm
+
+/// WinHTTP (http.c). Only `main` or a test can provide it: `provide { llm.Http }`.
+/// Shareable: each handle has its own state, and the one global is an atomic counter.
+pub shareable extern service Http {
+    fn open(@ptr host: [u16], port: u16, secure: u32, @ptr verb: [u16], @ptr path: [u16], @ptr headers: [u16], body: [u8], mut err: u32) -> u64 = "bh_open"
+    fn next(h: u64, ms: u32) -> i32 = "bh_next"
+    fn take(h: u64, mut out: [u8]) -> u64 = "bh_take"
+    fn status(h: u64) -> u32 = "bh_status"
+    fn retry_after(h: u64) -> u32 = "bh_retry_after"
+    fn close(h: u64) = "bh_close"
+    /// The next number of an atomic counter shared by the whole process.
+    fn serial() -> u64 = "bh_serial"
+}
+
+struct Url { secure: bool, host: str, port: u16, path: str }
+
+fn is_host(s: str) -> bool {
+    if s == "[::1]" { return true }
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// True when the text holds no control character (CR, LF, NUL included).
+fn is_clean(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// HTTPS only, except for this machine. `.None` for anything that could point elsewhere than it reads.
+fn parse_url(text: str) -> Option<llm.Url> {
+    if !is_clean(text) || text.contains(" ") || text.contains("#") { return .None }
+    let secure = text.starts_with("https://")
+    if !secure && !text.starts_with("http://") { return .None }
+    let rest: str = text[(if secure { 8u64 } else { 7u64 })..].clone()
+    let slash = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority: str = rest[0..slash].clone()
+    let path: str = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    let host = authority.clone()
+    let port: u16 = if secure { 443 } else { 80 }
+    if authority.contains(":") && !authority.ends_with("]") {
+        let parts = authority.split(":")
+        let last: str = parts[parts.len() - 1].clone()
+        let n = try { std.num.parse_u64(last)? } catch { _ => 0u64 }
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+        host = authority[0..authority.len() - last.len() - 1].clone()
+    }
+    if !is_host(host) { return .None }
+    let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    if !secure && !local { return .None }
+    .Some(llm.Url { secure, host, port, path })
+}
+
+/// One `name: value` line each. `.None` if any value could inject another header.
+fn header_block(headers: Vec<(str, str)>) -> Option<str> {
+    let out = ""
+    for (name, value) in headers {
+        if !is_clean(value) { return .None }
+        out.push(name)
+        out.push(": ")
+        out.push(value)
+        out.push("\r\n")
+    }
+    .Some(out)
+}
+
+fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+/// Returns a handle, or fails with the Win32 error code. Close it with `llm.Http.close`.
+fn http_open(url: llm.Url, verb: str, headers: str, body: str) -> u64 needs { llm.Http } fails { llm.NetError } {
+    let err: u32 = 0
+    let h = llm.Http.open(wide(url.host), url.port, if url.secure { 1u32 } else { 0u32 }, wide(verb), wide(url.path), wide(headers), std.bytes.of_str(body), mut err)
+    if h == 0 { fail llm.NetError { code: err.to_u64() } }
+    h
+}
+
+struct NetError { code: u64 }
+
+/// The WinHTTP error code behind a negative `next` result.
+fn net_code(step: i32) -> u64 { (0i32 - step).to_u64() }

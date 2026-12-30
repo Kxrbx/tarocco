@@ -7,3 +7,8 @@
 /docs/screens/defects/
 .env*
 *.key
+/docs/brand/concept-*
+/docs/brand/wordmark-a-*
+/docs/brand/preview.png
+/docs/brand/sheet.png
+*.exe

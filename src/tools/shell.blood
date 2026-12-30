@@ -1,0 +1,109 @@
+/// The `shell` tool. The command is the one the user saw and approved.
+namespace tools
+
+/// cmd's own commands (echo, dir) print in the OEM code page even after `chcp 65001`.
+priv const CP850: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{ad}±‗¾¶§÷¸°¨·¹³²■\u{a0}"
+
+/// Output as text: UTF-8, else read line by line as the Western European OEM code page.
+priv fn console_text(bytes: [u8]) -> str {
+    if try { std.text.from_utf8_slice(bytes)? } is .Ok(text) { return text.clone() }
+    let high: Vec<str> = []
+    for c in CP850.chars() {
+        let one = ""
+        one.push_char(c)
+        high.push(one)
+    }
+    let out = ""
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' && i + 1 != bytes.len() { continue }
+        let line = bytes[start..i + 1]
+        start = i + 1
+        if try { std.text.from_utf8_slice(line)? } is .Ok(text) {
+            out.push(text)
+            continue
+        }
+        for b in line {
+            if b < 128 { out.push_byte(b) } else { out.push(high[(b - 128).to_u64()]) }
+        }
+    }
+    out
+}
+
+/// Head and tail of a long output: errors are usually at the end.
+priv fn clip(bytes: [u8]) -> str {
+    let text = console_text(bytes)
+    if text.len() <= 30_000 { return text }
+    let from = text.len() - 15_000
+    while (text.byte(from) & 0xc0) == 0x80 { from += 1 }
+    "${cut(text, 15_000)}\n[... output cut ...]\n${text[from..]}"
+}
+
+/// The first statement stops cmd from picking up `git.cmd` or `chcp.bat` planted in the project.
+priv const CMD_PREFIX: str = "set NoDefaultCurrentDirectoryInExePath=1& chcp 65001 >nul & "
+
+priv fn shell_command(shell: str, command: str) -> std.sys.Command {
+    if shell == "cmd" { return std.sys.Command.win_shell("cmd.exe", "$CMD_PREFIX$command") }
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $command")
+    cmd
+}
+
+/// How much output is kept, both streams together.
+priv const CAPTURE_MAX: u64 = 1_000_000
+
+/// Takes what the child has written so far, without waiting for more.
+priv fn drain(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut errors: std.bytes.Bytes) {
+    // Bounded, so that a child which never stops writing cannot keep us here.
+    for i in 0..64u64 {
+        if (try { std.sys.IoChild.read_stdout_within(mut child, mut out, 0)? } catch { _ => 0u64 }) == 0 { break }
+    }
+    for i in 0..64u64 {
+        if (try { std.sys.IoChild.read_stderr_within(mut child, mut errors, 0)? } catch { _ => 0u64 }) == 0 { break }
+    }
+}
+
+priv fn run_shell(cwd: str, command: str, shell: str, timeout_ms: u64, stopped: () -> bool) -> tools.Outcome needs { std.sys.Process } {
+    let ms = if timeout_ms == 0 || timeout_ms > 600_000 { 600_000 } else { timeout_ms }
+    if shell == "cmd" && command.contains("\n") { return fail_with("cmd takes a single line; use powershell for scripts.") }
+    let cmd = shell_command(shell, command)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, ms * 1_000_000)
+    // `own_group` puts the child in a job object: `abort` ends its whole process tree.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind, .. } => return fail_with("The command could not start: $kind")
+    }
+    // Also reaps a finished command and ends whatever it left running.
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let status: Option<std.sys.Exit> = .None
+    // Why we ended it ourselves.
+    let cut_short = ""
+    while status is .None && cut_short == "" {
+        try { status = std.sys.IoChild.wait_within(mut child, 50_000_000)? } catch {
+            std.sys.IoError { kind, .. } => cut_short = if kind is .TimedOut {
+                "The command ran longer than $ms ms and was stopped with its child processes."
+            } else {
+                "The command was lost and stopped: $kind"
+            }
+        }
+        drain(mut child, mut stdout, mut stderr)
+        if status is .None && cut_short == "" && stopped() { cut_short = "Stopped by the user: the command and its child processes were ended." }
+        if stdout.len() + stderr.len() > CAPTURE_MAX { cut_short = "More than 1 MB of output: the command was stopped." }
+    }
+    let out = clip(stdout.view_of())
+    let errors = clip(stderr.view_of())
+    if errors != "" { out.push("\n[stderr]\n$errors") }
+    let ok = cut_short == "" && status is .Some(.Code { code }) && code == 0
+    if cut_short != "" {
+        out.push("\n[$cut_short]")
+    } else if status is .Some(exit) {
+        out.push("\n[$exit]")
+    }
+    Outcome { ok, output: out, diff: "" }
+}

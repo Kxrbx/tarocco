@@ -1,0 +1,335 @@
+/// read, write, edit, list, glob and grep. Every path here comes from `resolve`.
+namespace tools
+
+priv const MAX_FILE: u64 = 10_000_000
+priv const MAX_OUTPUT: u64 = 50_000
+
+@derive(Copy, Eq)
+priv enum Encoding { Utf8, Utf8Bom, Utf16Le, Utf16Be }
+
+/// None for binary content and for encodings we could not write back unchanged.
+priv fn decode(bytes: [u8]) -> Option<(str, Encoding)> {
+    if bytes.len() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        if bytes.len() % 2 != 0 { return .None }
+        let big = bytes[0] == 0xfe
+        let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+        for i in 1..bytes.len() / 2 {
+            let first = bytes[i * 2].to_u16()
+            let second = bytes[i * 2 + 1].to_u16()
+            units.push(if big { first * 256 + second } else { second * 256 + first })
+        }
+        let text = try { std.sys.utf16_to_utf8(units)? } catch { _ => return .None }
+        return .Some((text, if big { .Utf16Be } else { .Utf16Le }))
+    }
+    let bom = bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
+    for b in bytes {
+        if b == 0 { return .None }
+    }
+    let text = try { std.text.from_utf8_slice(bytes[if bom { 3 } else { 0 }..])? } catch { _ => return .None }
+    .Some((text, if bom { .Utf8Bom } else { .Utf8 }))
+}
+
+priv fn encode(text: str, encoding: Encoding) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match encoding {
+        .Utf8 | .Utf8Bom => {
+            if encoding == .Utf8Bom {
+                out.push(0xef)
+                out.push(0xbb)
+                out.push(0xbf)
+            }
+            for b in std.bytes.of_str(text) { out.push(b) }
+        }
+        .Utf16Le | .Utf16Be => {
+            let big = encoding == .Utf16Be
+            let units = std.utf16.utf8_to_utf16(text)
+            out.push(if big { 0xfe } else { 0xff })
+            out.push(if big { 0xff } else { 0xfe })
+            for u in units {
+                let high = (u / 256).to_u8()
+                let low_byte = (u % 256).to_u8()
+                out.push(if big { high } else { low_byte })
+                out.push(if big { low_byte } else { high })
+            }
+        }
+    }
+    out
+}
+
+/// Longest prefix of at most `max` bytes that does not cut a character.
+priv fn cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let n = max
+    while n > 0 && (s.byte(n) & 0xc0) == 0x80 { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn lf(s: str) -> str { s.replace("\r\n", "\n") }
+
+/// The file's content, or why it cannot be used. `.None` content: there is no file yet.
+priv fn load(t: Target) -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(t.path)?
+        if info.kind is .Dir { return .Err("${t.rel} is a folder.") }
+        if info.kind != .File { return .Err("${t.rel} is not a regular file.") }
+        if info.len > MAX_FILE { return .Err("${t.rel} is larger than 10 MB.") }
+        .Ok(.Some(std.sys.Fs.read(t.path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(.None) } else { .Err("Cannot read ${t.rel}: $kind") }
+    }
+}
+
+priv fn read_file(t: Target, offset: u64, limit: u64) -> tools.Outcome needs { std.sys.Fs } {
+    let bytes = match load(t) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return fail_with("${t.rel} does not exist.")
+        .Err(e) => return fail_with(e)
+    }
+    let text = if decode(bytes.view_of()) is .Some(d) {
+        d.0.clone()
+    } else {
+        for b in bytes.view_of() {
+            if b == 0 { return fail_with("${t.rel} is a binary file.") }
+        }
+        std.text.from_utf8_lossy(bytes.view_of())
+    }
+    let lines = text.split("\n")
+    if text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    let first = if offset == 0 { 0 } else { offset - 1 }
+    let out = ""
+    let i = first
+    while i < lines.len() && i - first < limit {
+        let line = if lines[i].ends_with("\r") { lines[i][0..lines[i].len() - 1].clone() } else { lines[i].clone() }
+        let shown = if line.len() > 2000 { "${cut(line, 2000)} [line cut]" } else { line }
+        if out.len() + shown.len() > MAX_OUTPUT { break }
+        out.push("${i + 1}\t$shown\n")
+        i += 1
+    }
+    if i < lines.len() { out.push("[${lines.len()} lines in total; continue with offset ${i + 1}]\n") }
+    done(out)
+}
+
+/// What `write` or `edit` would put in the file.
+priv struct Change { old: str, new: str, encoding: Encoding, existed: bool }
+
+priv fn change_diff(t: Target, c: Change) -> str { unified(lf(c.old), lf(c.new), t.rel, c.existed) }
+
+/// Writes through a sibling temporary file and a rename, so the file is never half-written.
+priv fn save(t: Target, planned: Result<Change, str>) -> tools.Outcome needs { std.sys.Fs } {
+    let c = match planned {
+        .Ok(c) => c
+        .Err(e) => return fail_with(e)
+    }
+    try {
+        let slash = std.text.rfind(t.path, "\\")?
+        std.sys.Fs.make_dir_all(t.path[0..slash + 1].clone())?
+        std.sys.Fs.write(t.path, encode(c.new, c.encoding))?
+    } catch {
+        _ => return fail_with("Cannot write ${t.rel}.")
+    }
+    Outcome { ok: true, output: "Wrote ${t.rel}.", diff: change_diff(t, c) }
+}
+
+priv fn planned_write(t: Target, content: str) -> Result<Change, str> needs { std.sys.Fs } {
+    match load(t) {
+        .Err(e) => .Err(e)
+        .Ok(.None) => .Ok(Change { old: "", new: content.clone(), encoding: .Utf8, existed: false })
+        .Ok(.Some(bytes)) => {
+            let (old, encoding) = decode(bytes.view_of()) ?? return .Err("${t.rel} is binary or in an unsupported encoding; it was not replaced.")
+            // Keep the line endings the file already has.
+            let crlf = old.count("\r\n")
+            let plain = lf(content)
+            let new = if crlf * 2 > old.count("\n") { plain.replace("\n", "\r\n") } else { plain }
+            let body = if new.starts_with("\u{feff}") { new[3..].clone() } else { new }
+            .Ok(Change { old: old.clone(), new: body, encoding, existed: true })
+        }
+    }
+}
+
+/// Number of places `needle` starts at, overlapping ones included.
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while from + needle.len() <= text.len() {
+        let at = try { std.text.find_from(text, needle, from)? } catch { _ => break }
+        n += 1
+        from = at + 1
+        while from < text.len() && (text.byte(from) & 0xc0) == 0x80 { from += 1 }
+    }
+    n
+}
+
+priv fn planned_edit(t: Target, old_string: str, new_string: str) -> Result<Change, str> needs { std.sys.Fs } {
+    if old_string == "" { return .Err("old_string is empty.") }
+    let bytes = match load(t) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return .Err("${t.rel} does not exist.")
+        .Err(e) => return .Err(e)
+    }
+    let (text, encoding) = decode(bytes.view_of()) ?? return .Err("${t.rel} is binary or in an unsupported encoding.")
+    let needle = lf(old_string)
+    let replacement = lf(new_string)
+    if text.contains("\r\n") && occurrences(text, needle.replace("\n", "\r\n")) > 0 {
+        needle = needle.replace("\n", "\r\n")
+        replacement = replacement.replace("\n", "\r\n")
+    }
+    let found = occurrences(text, needle)
+    if found == 0 { return .Err("old_string was not found in ${t.rel}.") }
+    if found > 1 { return .Err("old_string appears $found times in ${t.rel}; add surrounding lines.") }
+    .Ok(Change { old: text.clone(), new: text.replace(needle, replacement), encoding, existed: true })
+}
+
+priv fn list_dir(t: Target) -> tools.Outcome needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(t.path)? } catch { _ => return fail_with("Cannot list ${t.rel}.") }
+    let out = ""
+    for i in 0..entries.len() {
+        if i == 500 {
+            out.push("[${entries.len()} entries; the rest is not shown]\n")
+            break
+        }
+        let mark = match entries[i].kind {
+            .Dir => "/"
+            .Symlink => "@"
+            _ => ""
+        }
+        out.push("${entries[i].name}$mark\n")
+    }
+    done(if out == "" { "Empty folder." } else { out })
+}
+
+/// What `.gitignore` excludes under `root`, as git lists it (folders end with `/`). Outside a
+/// repository, the usual dependency and build folders.
+priv fn ignored(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if open_repo(root) is .Ok(repo) {
+        if git(repo, repo.cwd, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) is .Some(out) {
+            if exit_code(out) == 0 { return fields(out.stdout.view_of()) }
+        }
+    }
+    []
+}
+
+/// Regular files under `root`, as (absolute, relative with `/`). Links and junctions are never
+/// followed and `.git` is not entered. Once `stopped`, the list is left incomplete.
+// shortcut: the `git ls-files` for ignored names is not interrupted (30 s cap); stream it if a repo ever makes it slow.
+priv fn files_under(root: str, stopped: () -> bool) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let skip = ignored(root)
+    let out: Vec<(str, str)> = []
+    let folders: Vec<str> = [""]
+    let seen: u64 = 0
+    while folders.len() > 0 && !stopped() {
+        let folder = try { folders.pop()? } catch { _ => break }
+        let here = if folder == "" { root.clone() } else { "${bare(root)}\\${folder.replace("/", "\\")}" }
+        let entries = try { std.sys.Fs.list(here)? } catch { _ => continue }
+        for e in entries {
+            seen += 1
+            // shortcut: 50 000 entries, then the search stops; index the project if that is ever too few.
+            if seen > 50_000 { return out }
+            let rel = if folder == "" { e.name.clone() } else { "$folder/${e.name}" }
+            if e.kind == .Dir {
+                if low(e.name) != ".git" && !skip.contains("$rel/") && e.name != "node_modules" { folders.push(rel.clone()) }
+            } else if e.kind == .File && !skip.contains(rel) {
+                out.push(("${bare(here)}\\${e.name}", rel.clone()))
+            }
+        }
+    }
+    out.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.1.cmp(b.1) }
+    out
+}
+
+priv const SEARCH_STOPPED: str = "Stopped by the user: the search did not finish."
+
+/// A glob as a regular expression over a `/` path. A pattern without `/` matches the file name
+/// at any depth, as in `.gitignore`.
+priv fn glob_matcher(pattern: str) -> Option<regex.Matcher> {
+    let out = std.bytes.Bytes.new()
+    if !pattern.contains("/") { out.push_str("(.*/)?") }
+    let i: u64 = 0
+    let braces: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '*' && i + 1 < pattern.len() && pattern.byte(i + 1) == '*' {
+            if i + 2 < pattern.len() && pattern.byte(i + 2) == '/' {
+                out.push_str("(.*/)?")
+                i += 3
+            } else {
+                out.push_str(".*")
+                i += 2
+            }
+            continue
+        }
+        if c == '*' {
+            out.push_str("[^/]*")
+        } else if c == '?' {
+            out.push_str("[^/]")
+        } else if c == '{' {
+            braces += 1
+            out.push_str("(")
+        } else if c == '}' && braces > 0 {
+            braces -= 1
+            out.push_str(")")
+        } else if c == ',' && braces > 0 {
+            out.push_str("|")
+        } else {
+            if c == '.' || c == '+' || c == '(' || c == ')' || c == '|' || c == '^' || c == '$' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let text = try { out.to_str()? } catch { _ => return .None }
+    try { .Some(regex.Matcher.compile(text, regex.CompileOptions {})?) } catch { _ => .None }
+}
+
+priv fn glob_files(t: Target, pattern: str, stopped: () -> bool) -> tools.Outcome needs { std.sys.Fs, std.sys.Process } {
+    let matcher = glob_matcher(pattern) ?? return fail_with("Invalid pattern.")
+    let out = ""
+    let n: u64 = 0
+    let files = files_under(t.path, stopped)
+    if stopped() { return fail_with(SEARCH_STOPPED) }
+    for file in files {
+        if !matcher.matches(file.1) { continue }
+        n += 1
+        if n > 500 {
+            out.push("[more than 500 files; narrow the pattern]\n")
+            break
+        }
+        out.push("${file.1}\n")
+    }
+    done(if out == "" { "No file matches." } else { out })
+}
+
+/// `sensitive`: the user approved searching this very target, so nothing in it is skipped.
+priv fn grep_files(t: Target, pattern: str, only: str, sensitive: bool, stopped: () -> bool) -> tools.Outcome needs { std.sys.Fs, std.sys.Process } {
+    let matcher = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { _ => return fail_with("Invalid regular expression.") }
+    let filter = glob_matcher(if only == "" { "**" } else { only }) ?? return fail_with("Invalid file pattern.")
+    let single = try { std.sys.Fs.stat(t.path)?.kind is .File } catch { _ => return fail_with("${t.rel} does not exist.") }
+    let files: Vec<(str, str)> = if single { [(t.path.clone(), t.rel.clone())] } else { files_under(t.path, stopped) }
+    let out = ""
+    let n: u64 = 0
+    for file in files {
+        if stopped() { return fail_with(SEARCH_STOPPED) }
+        if !filter.matches(file.1) { continue }
+        if !sensitive && (guarded(file.1, false) || in_data_dir(file.0)) { continue }
+        let text = try {
+            if std.sys.Fs.stat(file.0)?.len > 2_000_000 { continue }
+            std.sys.Fs.read_text(file.0)?
+        } catch {
+            _ => continue
+        }
+        if text.contains("\0") { continue }
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i].trim_end()
+            if !regex.is_match(matcher, line) { continue }
+            n += 1
+            if n > 200 || out.len() > MAX_OUTPUT {
+                out.push("[too many matches; narrow the search]\n")
+                return done(out)
+            }
+            out.push("${file.1}:${i + 1}: ${cut(line, 300)}\n")
+        }
+    }
+    if stopped() { return fail_with(SEARCH_STOPPED) }
+    done(if out == "" { "No match." } else { out })
+}

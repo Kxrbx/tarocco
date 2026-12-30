@@ -1,0 +1,7 @@
+Package {
+    name: "claude"
+    deps: [
+        Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,134 @@
+/// Where the CLI is, what it inherits, and what may become one of its arguments.
+namespace claude
+
+fn folded(path: str) -> str {
+    std.text.lower(path.replace("/", "\\"))
+}
+
+/// `std.path.parent` only knows `/`.
+fn folder(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '\\' && path.byte(end - 1) != '/' { end -= 1 }
+    path[0..if end > 0 { end - 1 } else { 0 }].clone()
+}
+
+/// True when `path` is `base` or lies inside it.
+fn inside(path: str, base: str) -> bool {
+    let p = folded(path)
+    let f = folded(base)
+    while f.ends_with("\\") { f = f[0..f.len() - 1].clone() }
+    !f.is_empty() && (p == f || p.starts_with("$f\\"))
+}
+
+fn real(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() }
+}
+
+/// A `claude.exe` in `dir` must not come from the project or from the current directory. A project
+/// that contains the whole home folder still allows the user's own install.
+pub fn allowed_dir(dir: str, project: str, here: str, home: str) -> bool {
+    // A `PATH` entry may end with a separator.
+    if inside(dir, here) && inside(here, dir) { return false }
+    project.is_empty() || !inside(dir, project) || (!home.is_empty() && inside(home, project))
+}
+
+/// The value of `name` in "NAME=value" lines, ignoring case, or "".
+pub fn env_get(env: Vec<str>, name: str) -> str {
+    let want = "${std.text.lower(name)}="
+    for e in env { if std.text.lower(e).starts_with(want) { return e[want.len()..e.len()].clone() } }
+    ""
+}
+
+/// The official `claude.exe`: `PATH`, then `%USERPROFILE%\.local\bin`. Never a `.cmd` or `.bat`.
+pub fn locate(env: Vec<str>, project: str) -> Option<str> needs { std.sys.Fs } {
+    let home = claude.env_get(env, "USERPROFILE")
+    let dirs = std.path.split_paths_in(std.path.PathFlavor.Windows, claude.env_get(env, "PATH"))
+    if !home.is_empty() { dirs.push("$home\\.local\\bin") }
+    let here = real(".")
+    let root = if project.is_empty() { "" } else { real(project) }
+    let user = if home.is_empty() { "" } else { real(home) }
+    for dir in dirs {
+        if !std.path.is_fully_qualified_win(dir) { continue }
+        let found = "${dir}\\claude.exe"
+        let target = real(found)
+        let is_file = try { std.sys.Fs.stat(target)?.kind is .File } catch { _ => false }
+        if !is_file || !folded(target).ends_with(".exe") { continue }
+        // Both where it is listed and where it really is.
+        if claude.allowed_dir(dir, project, here, home) && claude.allowed_dir(real(dir), root, here, user) && claude.allowed_dir(folder(target), root, here, user) {
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+/// This process's environment as "NAME=value", without `CLAUDECODE`. `std.sys.Env` cannot be used
+/// from the engine's thread, so `cmd` prints it (`/u`: in UTF-16).
+pub fn child_env() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd.exe")
+    for a in ["/u", "/d", "/c", "set"] { std.sys.arg(mut cmd, a) }
+    let text = try {
+        let out = std.sys.run_bytes(cmd, 1_000_000)?
+        let units: Vec<u16> = []
+        let i: u64 = 0
+        while i + 1 < out.stdout.len() {
+            units.push(out.stdout[i].to_u16() | (out.stdout[i + 1].to_u16() << 8))
+            i += 2
+        }
+        std.sys.utf16_to_utf8(units)?
+    } catch { _ => "" }
+    claude.env_lines(text)
+}
+
+pub fn env_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        // A line with no `=` is the rest of a value that holds a line break.
+        if !line.contains("=") && !out.is_empty() {
+            let last = out.len() - 1
+            out[last] = "${out[last]}\n$line"
+        } else if !line.is_empty() {
+            out.push(line.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    for e in out { if !std.text.lower(e).starts_with("claudecode=") { kept.push(e.clone()) } }
+    kept
+}
+
+pub fn logged_in(status: str) -> bool {
+    try { std.json.Cursor.new(std.bytes.of_str(status)).bool_or("loggedIn", false)? } catch { _ => false }
+}
+
+fn plain(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+pub fn valid_session(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') { return false }
+        if !dash && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+/// "" means the CLI's default. Never something that reads as an option.
+pub fn valid_model(name: str) -> bool {
+    if name.is_empty() { return true }
+    if name.len() > 200 || !plain(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !plain(b) && b != '.' && b != '_' && b != '-' && b != ':' && b != '/' && b != '[' && b != ']' && b != '@' { return false }
+    }
+    true
+}
+
+/// Why this job cannot start a CLI, or "".
+pub fn refusal(st: claude.State) -> str {
+    if !std.path.is_fully_qualified_win(st.cwd) { return "le dossier du projet est invalide" }
+    if !st.session.is_empty() && !claude.valid_session(st.session) { return "l'identifiant de session est invalide" }
+    if !claude.valid_model(st.model) { return "le nom du modèle est invalide" }
+    ""
+}

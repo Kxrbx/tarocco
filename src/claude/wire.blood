@@ -1,0 +1,523 @@
+/// The stream-json protocol: commands and lines come in, `out` lines and events go out. The only
+/// disk access is what a permission request needs (see `touch`).
+namespace claude
+
+/// A permission request the window has not answered yet.
+struct Pending {
+    tool: str
+    input: str
+    /// The `updatedPermissions` sent with "always", "" for a simple allow.
+    remember: str
+}
+
+/// A tool call still running, kept to draw its diff.
+struct Running {
+    name: str
+    input: str
+}
+
+pub struct State {
+    cwd: str
+    session: str
+    model: str
+    mode: contract.Mode
+    quit: bool
+    /// A turn is owed a `TurnEnd`.
+    busy: bool
+    queued: Vec<str>
+    // Everything below belongs to one process.
+    ready: bool
+    drop: bool
+    /// Why the process is being dropped, when we know.
+    why: str
+    interrupted: bool
+    signed_out: bool
+    /// The CLI's running cost total, to report each turn's own share.
+    cost: f64
+    /// Resumed, and no total seen yet to measure from.
+    unpriced: bool
+    /// `set_permission_mode` requests not answered yet.
+    mode_pending: u64
+    /// Lines for the CLI's stdin, events for the window.
+    out: Vec<str>
+    emit: Vec<contract.Event>
+    asks: Map<str, claude.Pending>
+    tools: Map<str, claude.Running>
+    /// Messages already shown delta by delta.
+    streamed: Set<str>
+    message: str
+    requests: u64
+}
+
+pub fn new_state(cwd: str, session: str, model: str, mode: contract.Mode) -> claude.State {
+    claude.State {
+        cwd: cwd.clone(), session: session.clone(), model: model.clone(), mode, quit: false, busy: false, queued: [],
+        ready: false, drop: false, why: "", interrupted: false, signed_out: false, cost: 0.0, unpriced: false, mode_pending: 0, out: [], emit: [],
+        asks: Map.new<str, claude.Pending>(), tools: Map.new<str, claude.Running>(), streamed: Set.new<str>(), message: "", requests: 0,
+    }
+}
+
+/// Before a new process: forget the old one, keep the turn that is waiting for it.
+pub fn reset(mut st: claude.State) {
+    st.ready = false
+    st.drop = false
+    st.why = ""
+    st.interrupted = false
+    st.signed_out = false
+    st.cost = 0.0
+    st.unpriced = !st.session.is_empty()
+    st.mode_pending = 0
+    st.out = ["{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}"]
+    st.asks = Map.new<str, claude.Pending>()
+    st.tools = Map.new<str, claude.Running>()
+    st.streamed = Set.new<str>()
+    st.message = ""
+}
+
+fn quoted(text: str) -> str { std.json.encode(text.clone()) }
+
+fn user_line(text: str) -> str {
+    "{\"type\":\"user\",\"session_id\":\"\",\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":${quoted(text)}}}"
+}
+
+fn request(mut st: claude.State, kind: str, body: str) {
+    st.requests += 1
+    st.out.push("{\"type\":\"control_request\",\"request_id\":\"${kind}_${st.requests}\",\"request\":{$body}}")
+}
+
+fn respond(mut st: claude.State, id: str, response: str) {
+    st.out.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${quoted(id)},\"response\":$response}}")
+}
+
+fn deny(mut st: claude.State, id: str, message: str) {
+    respond(mut st, id, "{\"behavior\":\"deny\",\"message\":${quoted(message)}}")
+}
+
+fn drop_asks(mut st: claude.State) {
+    for id in st.asks.keys_view() { st.emit.push(.AskCancelled(id.clone())) }
+    st.asks = Map.new<str, claude.Pending>()
+}
+
+pub fn end_turn(mut st: claude.State, error: str) {
+    drop_asks(mut st)
+    st.queued = []
+    if st.busy { st.emit.push(.TurnEnd { error: error.clone() }) }
+    st.busy = false
+    st.interrupted = false
+}
+
+/// Tells the CLI to be in `st.mode`.
+fn send_mode(mut st: claude.State) {
+    let name = match st.mode { .Manual => "default", .AcceptEdits => "acceptEdits", .Plan => "plan" }
+    st.mode_pending += 1
+    request(mut st, "mode", "\"subtype\":\"set_permission_mode\",\"mode\":\"$name\"")
+}
+
+/// Plan only reads and offers its plan: anything else is refused.
+fn plan_refuses(tool: str) -> bool {
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" | "WebFetch" | "WebSearch" | "ExitPlanMode" => false
+        _ => true
+    }
+}
+
+priv const PLAN_REFUSAL: str = "Mode Plan : aucune modification ni commande."
+
+/// Takes back the cards already on screen that Plan would refuse.
+fn withdraw_for_plan(mut st: claude.State) {
+    let ids: Vec<str> = [id.clone() for id in st.asks.keys_view()]
+    for id in ids {
+        let .Some(ask) = st.asks.remove(id) else { continue }
+        if !plan_refuses(ask.tool) {
+            st.asks.insert(id.clone(), move ask)
+            continue
+        }
+        deny(mut st, id, PLAN_REFUSAL)
+        st.emit.push(.AskCancelled(id.clone()))
+    }
+}
+
+/// The CLI changed mode by itself: the window's picker must follow.
+fn mode_changed(mut st: claude.State, mode: contract.Mode) {
+    if mode == st.mode { return }
+    st.mode = mode
+    st.emit.push(.ModeChanged(mode))
+    if mode == .Plan { withdraw_for_plan(mut st) }
+}
+
+fn reported_mode(mut st: claude.State, name: str) {
+    // While our own change is unanswered, a report is older than it.
+    if name.is_empty() || st.mode_pending > 0 { return }
+    if name == "default" || name == "manual" { mode_changed(mut st, .Manual) }
+    else if name == "acceptEdits" { mode_changed(mut st, .AcceptEdits) }
+    else if name == "plan" { mode_changed(mut st, .Plan) }
+    // `auto`, `dontAsk` or a bypass: not a mode of ours, back to the one the user picked.
+    else { send_mode(mut st) }
+}
+
+pub fn command(mut st: claude.State, move cmd: contract.Command) {
+    match move cmd {
+        .Send(text) => {
+            st.busy = true
+            st.interrupted = false
+            if st.ready { st.out.push(user_line(text)) } else { st.queued.push(text.clone()) }
+        }
+        .Answer { request, allow, always } => {
+            let .Some(ask) = st.asks.remove(request) else { return }
+            if !allow {
+                deny(mut st, request, "L'utilisateur a refusé cette action.")
+                return
+            }
+            let extra = if always && !ask.remember.is_empty() { ",\"updatedPermissions\":${ask.remember}" } else { "" }
+            respond(mut st, request, "{\"behavior\":\"allow\",\"updatedInput\":${ask.input}$extra}")
+        }
+        .Interrupt => {
+            if !st.busy { return }
+            if st.ready {
+                st.interrupted = true
+                request(mut st, "stop", "\"subtype\":\"interrupt\"")
+            } else {
+                claude.end_turn(mut st, "")
+            }
+        }
+        .SetMode(mode) => {
+            st.mode = mode
+            if mode == .Plan { withdraw_for_plan(mut st) }
+            send_mode(mut st)
+        }
+        .SetModel(model) => {
+            if !claude.valid_model(model) {
+                st.emit.push(.TurnEnd { error: "le nom du modèle est invalide" })
+                return
+            }
+            st.model = model.clone()
+            let arg = if model.is_empty() { "" } else { ",\"model\":${quoted(model)}" }
+            request(mut st, "model", "\"subtype\":\"set_model\"$arg")
+        }
+        .Shutdown => st.quit = true
+    }
+}
+
+/// The process is gone or being dropped: close the turn it was running.
+pub fn died(mut st: claude.State, stderr: str) {
+    st.ready = false
+    if stderr.contains("No conversation found") { st.session = "" }
+    if !st.busy { return }
+    if signed_out_text(stderr) {
+        st.emit.push(.SignedOut(.Claude))
+        claude.end_turn(mut st, "Claude Code n'est pas connecté")
+        return
+    }
+    if !st.why.is_empty() {
+        claude.end_turn(mut st, st.why.clone())
+        return
+    }
+    let last = ""
+    for line in stderr.lines() { if !line.trim().is_empty() { last = line.trim().clone() } }
+    let detail = if last.is_empty() { "" } else { " (${clip(last, 200)})" }
+    claude.end_turn(mut st, "Claude Code s'est arrêté de façon inattendue$detail")
+}
+
+fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { text.clone() } else { "${text[0..text.floor_char_boundary(max)]}…" }
+}
+
+fn signed_out_text(text: str) -> bool {
+    text.starts_with("Failed to authenticate") || text.starts_with("Not logged in") || text.contains("Please run /login")
+}
+
+/// Handles every complete line of `pending` and leaves the unfinished one. `scanned` remembers how
+/// far the newline search went, so a huge line is not searched again at each read.
+pub fn take_lines(mut st: claude.State, mut pending: std.bytes.Bytes, mut scanned: u64) needs { std.sys.Fs } {
+    let start: u64 = 0
+    let at = scanned
+    while at < pending.len() {
+        if pending.view_of()[at] == '\n' {
+            claude.line(mut st, pending.view_of()[start..at])
+            start = at + 1
+        }
+        at += 1
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(pending.view_of()[start..pending.len()])
+        pending = move rest
+    }
+    scanned = pending.len()
+}
+
+/// One stdout line. Anything that is not a JSON object is skipped.
+pub fn line(mut st: claude.State, text: [u8]) needs { std.sys.Fs } {
+    if text.len() == 0 || text[0] != '{' { return }
+    let _ = try read_line(mut st, std.json.Cursor.new(text))
+}
+
+fn is_subagent(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    root.opt_field("parent_tool_use_id")?.is_some()
+}
+
+fn text_of(c: std.json.Cursor) -> str {
+    std.text.from_utf8_lossy(c.raw() ?? std.bytes.of_str("").view_of())
+}
+
+fn read_line(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } fails { std.json.Bad } {
+    let kind = root.str_or("type", "")?
+    if kind == "stream_event" { on_delta(mut st, root)? }
+    else if kind == "assistant" { on_assistant(mut st, root)? }
+    else if kind == "user" { on_results(mut st, root)? }
+    else if kind == "result" { on_result(mut st, root) }
+    else if kind == "system" {
+        let sub = root.str_or("subtype", "")?
+        if sub == "init" { on_session(mut st, root.str_or("session_id", "")?) }
+        if sub == "init" || sub == "status" { reported_mode(mut st, root.str_or("permissionMode", "")?) }
+        if sub == "api_retry" && root.str_or("error", "")? == "authentication_failed" { st.signed_out = true }
+    } else if kind == "control_request" { on_request(mut st, root)? }
+    else if kind == "control_cancel_request" {
+        let id = root.str_or("request_id", "")?
+        if st.asks.remove(id) is .Some(_) { st.emit.push(.AskCancelled(id)) }
+    } else if kind == "control_response" { on_response(mut st, root)? }
+}
+
+fn on_session(mut st: claude.State, id: str) {
+    // It becomes an argument of the next launch, so it is checked like any other.
+    if id != st.session && claude.valid_session(id) {
+        st.session = id.clone()
+        st.emit.push(.Session(id.clone()))
+    }
+}
+
+fn on_response(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad } {
+    let response = root.field("response")?
+    let id = response.str_or("request_id", "")?
+    let ok = response.str_or("subtype", "")? == "success"
+    if id == "init" {
+        if ok {
+            st.ready = true
+            for text in st.queued { st.out.push(user_line(text)) }
+            st.queued = []
+            let _ = try { reported_mode(mut st, response.field("response")?.str_or("current_permission_mode", "")?) }
+        } else {
+            st.why = "Claude Code a refusé de démarrer la session"
+            st.drop = true
+        }
+        return
+    }
+    if id.starts_with("mode_") && st.mode_pending > 0 { st.mode_pending -= 1 }
+    if !ok && (id.starts_with("mode_") || id.starts_with("model_")) {
+        // The window now shows a setting the CLI does not have: restart it with the right flags.
+        st.why = "Claude Code a refusé le changement de réglage, renvoyez le message"
+        st.drop = true
+    }
+}
+
+/// The CLI's own explanation on one line. `title` and `description` can carry the model's words,
+/// so they are never shown as a reason.
+fn cli_reason(ask: std.json.Cursor) -> str {
+    let text = try { ask.str_or("decision_reason", "")? } catch { _ => "" }
+    for c in ["\r", "\n", "\t"] { text = text.replace(c, " ") }
+    clip(text.trim().clone(), 200)
+}
+
+fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } fails { std.json.Bad } {
+    let id = root.str_or("request_id", "")?
+    let ask = root.field("request")?
+    let subtype = ask.str_or("subtype", "")?
+    if subtype != "can_use_tool" {
+        st.out.push("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${quoted(id)},\"error\":\"unsupported request\"}}")
+        return
+    }
+    let tool = ask.str_or("tool_name", "")?
+    if tool == "AskUserQuestion" {
+        deny(mut st, id, "Cette application ne peut pas afficher de formulaire. Posez votre question en texte simple dans votre réponse.")
+        return
+    }
+    // A request can cross the switch to Plan on its way here.
+    if st.mode == .Plan && plan_refuses(tool) {
+        deny(mut st, id, PLAN_REFUSAL)
+        return
+    }
+    let input = match ask.get_field("input")? { .Some(v) => text_of(v), .None => "{}" }
+    let blocked = ask.opt_field("blocked_path")?.is_some()
+    let touch = claude.touch(st.cwd, tool, input, blocked)
+    // Outside the project and guarded files are asked every time: nothing to remember there.
+    // The CLI's `permission_suggestions` are never sent back: they widen to prefixes and modes.
+    let remember = if touch.outside { "" } else { claude.remembered(tool, input, touch.target) }
+    st.asks.insert(id.clone(), claude.Pending { tool: tool.clone(), input: input.clone(), remember })
+    st.emit.push(.Ask {
+        request: id, tool_id: ask.str_or("tool_use_id", "")?, tool, input, reason: cli_reason(ask),
+        target: touch.target, outside: touch.outside, diff: touch.diff,
+    })
+}
+
+fn on_delta(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad } {
+    if is_subagent(root)? { return }
+    let event = root.field("event")?
+    let kind = event.str_or("type", "")?
+    if kind == "message_start" {
+        st.message = event.field("message")?.str_or("id", "")?
+    } else if kind == "content_block_delta" {
+        let delta = event.field("delta")?
+        let what = delta.str_or("type", "")?
+        if what == "text_delta" {
+            st.emit.push(.Text(delta.str_or("text", "")?))
+            let _ = st.streamed.insert(st.message.clone())
+        } else if what == "thinking_delta" {
+            st.emit.push(.Reasoning(delta.str_or("thinking", "")?))
+            let _ = st.streamed.insert(st.message.clone())
+        }
+    }
+}
+
+fn on_assistant(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad } {
+    let failed = root.str_or("error", "")?
+    if failed == "authentication_failed" { st.signed_out = true }
+    let message = root.field("message")?
+    // An error message's text comes again in the `result`; a subagent's text is not the answer.
+    let show = failed.is_empty() && !is_subagent(root)? && !st.streamed.contains(message.str_or("id", "")?)
+    let content = message.field("content")?
+    while content.next_elem()? is .Some(block) {
+        let kind = block.str_or("type", "")?
+        if kind == "text" && show { st.emit.push(.Text(block.str_or("text", "")?)) }
+        else if kind == "thinking" && show { st.emit.push(.Reasoning(block.str_or("thinking", "")?)) }
+        else if kind == "tool_use" {
+            let id = block.str_or("id", "")?
+            let name = block.str_or("name", "")?
+            let input = match block.get_field("input")? { .Some(v) => text_of(v), .None => "{}" }
+            st.tools.insert(id.clone(), claude.Running { name: name.clone(), input: input.clone() })
+            st.emit.push(.ToolStart(contract.ToolCall { id, name, input, state: .Running, output: "", diff: "" }))
+        }
+    }
+}
+
+fn result_text(block: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(content) = block.opt_field("content")? else { return "" }
+    if content.kind()? is .Str { return content.as_str()? }
+    let parts: Vec<str> = []
+    while content.next_elem()? is .Some(part) {
+        let kind = part.str_or("type", "")?
+        parts.push(if kind == "text" { part.str_or("text", "")? } else { "[$kind]" })
+    }
+    std.text.join(parts, "\n")
+}
+
+fn on_results(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad } {
+    let content = root.field("message")?.field("content")?
+    if !(content.kind()? is .Array) { return }
+    let detail = root.opt_field("tool_use_result")?
+    while content.next_elem()? is .Some(block) {
+        if block.str_or("type", "")? != "tool_result" { continue }
+        let id = block.str_or("tool_use_id", "")?
+        let ok = !block.bool_or("is_error", false)?
+        let diff = ""
+        if st.tools.remove(id) is .Some(call) {
+            if ok { diff = try { claude.diff_for(st.cwd, call.name, call.input, detail)? } catch { _ => "" } }
+            if ok && call.name == "EnterPlanMode" { mode_changed(mut st, .Plan) }
+            // The CLI may go back to a wider mode than the picker can know of: an approved plan
+            // is followed by Manual, stated to both sides.
+            if ok && call.name == "ExitPlanMode" {
+                mode_changed(mut st, .Manual)
+                send_mode(mut st)
+            }
+        }
+        st.emit.push(.ToolEnd { id, ok, output: result_text(block)?, diff })
+    }
+}
+
+fn side(mut out: str, sign: str, text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let lines = text.lines()
+    for l in lines { out.push("$sign$l\n") }
+    lines.len()
+}
+
+/// Unified diff of an `Edit` or `Write`: the CLI's own patch when it sends one, else its input.
+pub fn diff_for(cwd: str, name: str, input: str, detail: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    if name != "Edit" && name != "Write" { return "" }
+    let args = std.json.Cursor.new(std.bytes.of_str(input))
+    let path = args.str_or("file_path", "")?.replace("\\", "/")
+    if path.is_empty() { return "" }
+    let root = "${cwd.replace("\\", "/")}/"
+    if std.text.lower(path).starts_with(std.text.lower(root)) { path = path[root.len()..path.len()].clone() }
+    let hunks = ""
+    let kind = ""
+    if detail is .Some(d) {
+        if d.kind()? is .Object {
+            kind = d.str_or("type", "")?
+            if d.opt_field("structuredPatch")? is .Some(found) {
+                let patch = found
+                while patch.next_elem()? is .Some(h) {
+                    hunks.push("@@ -${h.u64_or("oldStart", 0)?},${h.u64_or("oldLines", 0)?} +${h.u64_or("newStart", 0)?},${h.u64_or("newLines", 0)?} @@\n")
+                    let lines = h.field("lines")?
+                    while lines.next_elem()? is .Some(l) { hunks.push("${l.as_str()?}\n") }
+                }
+            }
+        }
+    }
+    if !hunks.is_empty() {
+        let before = if kind == "create" { "/dev/null" } else { "a/$path" }
+        return "--- $before\n+++ b/$path\n$hunks"
+    }
+    let body = ""
+    if name == "Edit" {
+        let old = side(mut body, "-", args.str_or("old_string", "")?)
+        let new = side(mut body, "+", args.str_or("new_string", "")?)
+        if body.is_empty() { return "" }
+        "--- a/$path\n+++ b/$path\n@@ -1,$old +1,$new @@\n$body"
+    } else {
+        // An overwritten file without a patch: its old content is unknown, so no diff is better.
+        if kind == "update" { return "" }
+        let new = side(mut body, "+", args.str_or("content", "")?)
+        "--- /dev/null\n+++ b/$path\n@@ -0,0 +1,$new @@\n$body"
+    }
+}
+
+fn on_result(mut st: claude.State, root: std.json.Cursor) {
+    // `is_error` first: a failed turn can still say `subtype: "success"`.
+    let failed = root.bool_or("is_error", false) ?? false
+    on_session(mut st, try { root.str_or("session_id", "")? } catch { _ => "" })
+    let _ = try {
+        let usage = root.field("usage")?
+        let input = usage.u64_or("input_tokens", 0)? + usage.u64_or("cache_creation_input_tokens", 0)? + usage.u64_or("cache_read_input_tokens", 0)?
+        // `usage` covers this turn; `total_cost_usd` is a running total.
+        let total = root.f64_or("total_cost_usd", 0.0)?
+        // shortcut: right after `--resume` the total also holds the session's earlier spend, so this
+        // turn's share would be overstated: 0.0 is sent. Save the total with the thread to fix it.
+        let cost = if st.unpriced || total <= 0.0 { 0.0 } else if total >= st.cost { total - st.cost } else { total }
+        if total > 0.0 {
+            st.cost = total
+            st.unpriced = false
+        }
+        st.emit.push(.Usage { input, output: usage.u64_or("output_tokens", 0)?, cost_usd: cost })
+    }
+    if !failed || st.interrupted {
+        drop_asks(mut st)
+        st.emit.push(.TurnEnd { error: "" })
+        st.busy = false
+        st.interrupted = false
+        return
+    }
+    let text = try { root.str_or("result", "")? } catch { _ => "" }
+    let _ = try {
+        if text.is_empty() && root.opt_field("errors")? is .Some(list) {
+            let errors = list
+            while errors.next_elem()? is .Some(e) {
+                if !text.is_empty() { text.push("; ") }
+                text.push(e.as_str()?)
+            }
+        }
+    }
+    if text.is_empty() { text = try { root.str_or("subtype", "erreur inconnue")? } catch { _ => "erreur inconnue" } }
+    st.busy = true
+    if st.signed_out || signed_out_text(text) {
+        st.emit.push(.SignedOut(.Claude))
+        // A fresh process after signing in.
+        st.drop = true
+        claude.end_turn(mut st, "Claude Code n'est pas connecté")
+    } else if text.contains("No conversation found") {
+        st.session = ""
+        st.drop = true
+        claude.end_turn(mut st, "la session précédente est introuvable, le prochain message en ouvrira une nouvelle")
+    } else {
+        claude.end_turn(mut st, clip(text, 300))
+    }
+}

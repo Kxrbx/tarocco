@@ -1,0 +1,202 @@
+/// Unified diffs (through pkg/diff's row cursor) into files and hunks. Pure.
+namespace blocks
+
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    Context
+    Add
+    Del
+}
+
+pub struct Row {
+    kind: blocks.RowKind
+    old: u64
+    new: u64
+    text: str
+}
+
+pub struct Hunk {
+    a_start: u64
+    a_count: u64
+    b_start: u64
+    b_count: u64
+    rows: Vec<blocks.Row> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    Modified
+    New
+    Deleted
+    Renamed
+    Binary
+}
+
+pub struct FilePatch {
+    old: str = ""
+    new: str = ""
+    kind: blocks.FileKind = .Modified
+    /// Hunks are in patch order, so an index here is the unified diff's hunk index.
+    hunks: Vec<blocks.Hunk> = []
+    add: u64 = 0
+    del: u64 = 0
+}
+
+/// The path shown and sent with `KeepHunk` / `RevertHunk`.
+pub fn FilePatch.path(f: blocks.FilePatch) -> str {
+    if f.kind is .Deleted || f.new.is_empty() { f.old.clone() } else { f.new.clone() }
+}
+
+/// Undoes git's C-style quoting (`"d\303\251j\303\240"`).
+pub fn unquote(s: str) -> str {
+    let n = s.len()
+    if n < 2 || s.byte(0) != '"' || s.byte(n - 1) != '"' { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < n - 1 {
+        let c = s.byte(i)
+        if c != '\\' || i + 1 >= n - 1 {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let d = s.byte(i + 1)
+        if d >= '0' && d <= '7' && i + 3 < n - 1 {
+            let value = (d - '0').to_u32() * 64 + (s.byte(i + 2) - '0').to_u32() * 8 + (s.byte(i + 3) - '0').to_u32()
+            out.push_byte(value.to_u8())
+            i += 4
+        } else {
+            out.push_byte(if d == 't' { 9u8 } else if d == 'n' { 10u8 } else { d })
+            i += 2
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn label_path(label: str) -> str {
+    let l = if label.contains("\t") { label.split("\t")[0].clone() } else { label.clone() }
+    unquote(l)
+}
+
+priv fn strip_prefix(path: str, prefix: str) -> str {
+    if path.starts_with(prefix) { path[prefix.len()..].clone() } else { path.clone() }
+}
+
+priv fn git_header(rest: str, mut f: blocks.FilePatch) {
+    let cut = try { rest.find(" b/")? } catch { _ => rest.len() }
+    let cut_q = try { rest.find(" \"b/")? } catch { _ => cut }
+    let at = std.num.min<u64>(cut, cut_q)
+    if at >= rest.len() { return }
+    let a = rest[0..at].clone()
+    let b = rest[at + 1..].clone()
+    f.old = strip_prefix(unquote(a), "a/")
+    f.new = strip_prefix(unquote(b), "b/")
+}
+
+priv fn flush(mut out: Vec<blocks.FilePatch>, mut f: blocks.FilePatch, mut used: bool) {
+    if used {
+        let done = std.mem.replace(mut f, blocks.FilePatch {})
+        out.push(move done)
+    }
+    used = false
+}
+
+pub fn parse_patch(text: str) -> Vec<blocks.FilePatch> {
+    let out: Vec<blocks.FilePatch> = []
+    let file = blocks.FilePatch {}
+    let used = false
+    let git = false
+    let data: [u8] = text
+    let cursor = diff.patch_rows(data)
+    while cursor.next() is .Some(row) {
+        match row {
+            .Meta { text: span, .. } => {
+                let line = text[span.start..span.end]
+                if line.starts_with("diff --git ") {
+                    flush(mut out, mut file, mut used)
+                    used = true
+                    git = true
+                    git_header(line[11..].clone(), mut file)
+                } else if line.starts_with("new file mode") {
+                    file.kind = .New
+                } else if line.starts_with("deleted file mode") {
+                    file.kind = .Deleted
+                } else if line.starts_with("rename from ") {
+                    file.old = unquote(line[12..].clone())
+                    file.kind = .Renamed
+                } else if line.starts_with("rename to ") {
+                    file.new = unquote(line[10..].clone())
+                    file.kind = .Renamed
+                } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+                    file.kind = .Binary
+                    used = true
+                }
+            }
+            .OldFile { label, .. } => {
+                if !git && file.hunks.len() > 0 { flush(mut out, mut file, mut used) }
+                used = true
+                let path = label_path(text[label.start..label.end].clone())
+                if path == "/dev/null" { file.kind = .New; file.old = "" } else { file.old = strip_prefix(path, "a/") }
+            }
+            .NewFile { label, .. } => {
+                let path = label_path(text[label.start..label.end].clone())
+                if path == "/dev/null" { file.kind = .Deleted; file.new = "" } else { file.new = strip_prefix(path, "b/") }
+            }
+            .HunkHeader { header, .. } => {
+                used = true
+                file.hunks.push(blocks.Hunk { a_start: header.a_start, a_count: header.a_count, b_start: header.b_start, b_count: header.b_count })
+            }
+            .Context { old_line, new_line, text: span, .. } => {
+                if file.hunks.len() == 0 { continue }
+                let h = file.hunks.len() - 1
+                file.hunks[h].rows.push(blocks.Row { kind: .Context, old: old_line, new: new_line, text: text[span.start..span.end].clone() })
+            }
+            .Add { new_line, text: span, .. } => {
+                if file.hunks.len() == 0 { continue }
+                let h = file.hunks.len() - 1
+                file.add += 1
+                file.hunks[h].rows.push(blocks.Row { kind: .Add, old: 0, new: new_line, text: text[span.start..span.end].clone() })
+            }
+            .Delete { old_line, text: span, .. } => {
+                if file.hunks.len() == 0 { continue }
+                let h = file.hunks.len() - 1
+                file.del += 1
+                file.hunks[h].rows.push(blocks.Row { kind: .Del, old: old_line, new: 0, text: text[span.start..span.end].clone() })
+            }
+            _ => {}
+        }
+    }
+    flush(mut out, mut file, mut used)
+    out
+}
+
+/// A run of rows `[start, end)`; `fold` marks unchanged lines hidden until asked for.
+@derive(Copy, Eq, Show)
+pub struct Stretch {
+    start: u64
+    end: u64
+    fold: bool
+}
+
+/// Hides the middle of long unchanged runs, keeping 3 lines around each change.
+pub fn stretches(rows: Vec<blocks.Row>) -> Vec<blocks.Stretch> {
+    let out: Vec<blocks.Stretch> = []
+    let n = rows.len()
+    let shown: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !(rows[i].kind is .Context) { i += 1; continue }
+        let j = i
+        while j < n && rows[j].kind is .Context { j += 1 }
+        let from = if i == 0 { 0 } else { i + 3 }
+        let to = if j == n { n } else if j >= 3 { j - 3 } else { 0 }
+        if to > from && to - from >= 4 {
+            if from > shown { out.push(blocks.Stretch { start: shown, end: from, fold: false }) }
+            out.push(blocks.Stretch { start: from, end: to, fold: true })
+            shown = to
+        }
+        i = j
+    }
+    if shown < n { out.push(blocks.Stretch { start: shown, end: n, fold: false }) }
+    out
+}

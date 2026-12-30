@@ -1,0 +1,29 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    windows: Windows {
+        product: "Tarocco"
+        description: "Tarocco"
+        icon: "tarocco.ico"
+    }
+    deps: [
+        Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "llm", source: .Path { path: "../llm" }, allow_ffi: true }
+        Dep { name: "claude", source: .Path { path: "../claude" }, allow_ffi: true }
+        Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
+        Dep { name: "blocks", source: .Path { path: "../blocks" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.doc", source: .Blood }
+        // `blocks` diffs through `diff`; only the root package may approve its callbacks.
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+    ffi: Ffi {
+        symbols: ["app_*"]
+        windows: Link {
+            c_sources: ["native.c"]
+            libs: ["ole32", "shell32", "advapi32", "user32", "uuid"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

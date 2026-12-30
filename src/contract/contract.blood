@@ -1,0 +1,116 @@
+/// Types shared by every module. Only the orchestrator edits this file.
+namespace contract
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    Claude
+    OpenCodeGo
+    OpenGateway
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Manual
+    AcceptEdits
+    Plan
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User
+    Assistant
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToolState {
+    Running
+    Waiting
+    Done
+    Failed
+}
+
+pub struct Model {
+    id: str
+    name: str
+    provider: contract.Provider
+    context: u64
+}
+
+pub struct ToolCall {
+    id: str
+    name: str
+    /// JSON object, exactly as the model sent it.
+    input: str
+    state: contract.ToolState
+    output: str
+    /// Unified diff when the tool changed a file, else "".
+    diff: str
+}
+
+/// One visible piece of a message, in display order.
+pub enum Part {
+    Text(str)
+    Reasoning(str)
+    Tool(contract.ToolCall)
+}
+
+pub struct Message {
+    role: contract.Role
+    parts: Vec<contract.Part>
+}
+
+/// Everything an engine needs to run one thread.
+pub struct Job {
+    provider: contract.Provider
+    model: str
+    mode: contract.Mode
+    /// Absolute project folder. Tools never write outside it without a permission.
+    cwd: str
+    /// Claude session id to resume, or the stable per-thread id for the HTTP providers.
+    session: str
+    /// Empty for Claude.
+    base_url: str
+    /// Empty for Claude. Never log it, never put it in an Event or an error text.
+    key: str
+    history: Vec<contract.Message>
+}
+
+/// Window to engine.
+pub enum Command {
+    Send(str)
+    Answer { request: str, allow: bool, always: bool }
+    Interrupt
+    SetMode(contract.Mode)
+    SetModel(str)
+    Shutdown
+}
+
+/// Engine to window.
+pub enum Event {
+    Session(str)
+    Text(str)
+    Reasoning(str)
+    ToolStart(contract.ToolCall)
+    ToolEnd { id: str, ok: bool, output: str, diff: str }
+    /// The engine waits for `Command.Answer` with the same `request`.
+    Ask {
+        request: str
+        tool_id: str
+        tool: str
+        input: str
+        reason: str
+        /// Real resolved path the call would touch, "" when it has none.
+        target: str
+        /// The target is outside the project, or a guarded file.
+        outside: bool
+        /// What the call would change on disk, as a unified diff, else "".
+        diff: str
+    }
+    AskCancelled(str)
+    Usage { input: u64, output: u64, cost_usd: f64 }
+    /// The engine changed the permission mode itself; the picker must follow.
+    ModeChanged(contract.Mode)
+    SignedOut(contract.Provider)
+    /// End of a turn; `error` is "" on success. The engine then waits for the next command.
+    TurnEnd { error: str }
+}

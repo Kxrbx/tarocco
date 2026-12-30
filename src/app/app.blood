@@ -1,0 +1,364 @@
+// Wiring: the window loop, the engine pool, the background worker and the side effects.
+namespace app
+
+extern service Native {
+    fn pick_folder(mut out: [u8]) -> u64 = "app_pick_folder"
+    fn system_dark() -> i32 = "app_system_dark"
+    fn open_url(url: [u8]) = "app_open_url"
+}
+
+/// Work that would freeze the window: network, git, spawning the CLI.
+pub enum Req {
+    Models(str)
+    ClaudeStatus
+    SignIn
+    Diff(str)
+    Revert { cwd: str, file: str, hunk: u64, seen: str, confirmed: bool }
+}
+
+pub enum Rep {
+    Models { list: Vec<contract.Model>, has_go: bool, has_gateway: bool }
+    Claude(bool)
+    /// `problem` says why the diff of a repository is empty, "" when nothing is wrong.
+    Diff { cwd: str, diff: str, problem: str }
+    Nothing
+    Refused { cwd: str, diff: str, error: str }
+    /// The revert would delete a file: the user is asked first.
+    Confirm { cwd: str, file: str, hunk: u64, seen: str }
+}
+
+fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, demo: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, llm.Http } {
+    while true {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { break }
+        if demo { app.demo_engine(job, cmds, events) }
+        else if job.provider == .Claude { claude.run(job, cmds, events) }
+        else { llm.run(job, cmds, events) }
+        let _ = events.send(.TurnEnd { error: app.EXITED })
+    }
+}
+
+fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, std.sys.Process, llm.Http, tools.Dpapi } {
+    match req {
+        .Models(url) => {
+            if demo { return .Models { list: app.demo_models(), has_go: true, has_gateway: false } }
+            let go = tools.load_key(.OpenCodeGo)
+            let gateway = tools.load_key(.OpenGateway)
+            let list: Vec<contract.Model> = []
+            if !go.is_empty() { for m in llm.models(.OpenCodeGo, app.OPENCODE_URL, go) { list.push(m.clone()) } }
+            if !gateway.is_empty() && app.valid_base_url(url) { for m in llm.models(.OpenGateway, url, gateway) { list.push(m.clone()) } }
+            .Models { list: move list, has_go: !go.is_empty(), has_gateway: !gateway.is_empty() }
+        }
+        .ClaudeStatus => .Claude(demo || claude.signed_in())
+        .SignIn => {
+            if !demo { claude.sign_in() }
+            .Nothing
+        }
+        .Diff(cwd) => {
+            let diff = if demo { app.demo_diff(cwd) } else { tools.git_diff(cwd) }
+            let problem = if !demo && diff.is_empty() { tools.diff_problem(cwd) } else { "" }
+            .Diff { cwd: cwd.clone(), diff, problem }
+        }
+        .Revert { cwd, file, hunk, seen, confirmed } => {
+            if demo { return .Diff { cwd: cwd.clone(), diff: "", problem: "" } }
+            if !confirmed && tools.revert_deletes(cwd, file) { return .Confirm { cwd: cwd.clone(), file: file.clone(), hunk, seen: seen.clone() } }
+            // `revert_hunk` goes by position: it must still be the diff that was on screen.
+            let now = tools.git_diff(cwd)
+            if now != seen {
+                return .Refused { cwd: cwd.clone(), diff: now, error: "Le diff a changé depuis son affichage. Rien n'a été annulé : relisez-le, puis recommencez." }
+            }
+            let error = tools.revert_hunk(cwd, file, hunk)
+            if error.is_empty() { .Diff { cwd: cwd.clone(), diff: tools.git_diff(cwd), problem: "" } }
+            else { .Refused { cwd: cwd.clone(), diff: now, error } }
+        }
+    }
+}
+
+fn complain(mut s: app.State, text: str) {
+    let id = s.current.clone()
+    if !id.is_empty() && s.errors.lookup(id) is .None { s.errors.insert(id, text.clone()) }
+}
+
+fn on_rep(mut s: app.State, move rep: app.Rep, mut out: Vec<app.Action>) {
+    if s.pending > 0 { s.pending -= 1 }
+    match move rep {
+        .Models { list, has_go, has_gateway } => {
+            s.models = list.clone()
+            s.has_go = has_go
+            s.has_gateway = has_gateway
+        }
+        .Claude(ok) => s.claude = if ok { 1 } else { 2 }
+        .Diff { cwd, diff, problem } => if s.thread(s.current) is .Some(i) && s.threads[i].cwd == cwd {
+            s.diff = diff.clone()
+            s.diff_problem = problem.clone()
+        }
+        .Nothing => {}
+        .Refused { cwd, diff, error } => if s.thread(s.current) is .Some(i) && s.threads[i].cwd == cwd {
+            s.diff = diff.clone()
+            s.diff_error = error.clone()
+        }
+        .Confirm { cwd, file, hunk, seen } => if s.popup is .None && s.thread(s.current) is .Some(i) && s.threads[i].cwd == cwd {
+            s.revert = .Some(app.Revert { cwd: cwd.clone(), file: file.clone(), hunk, seen: seen.clone() })
+            s.folds = []
+            s.popup = .Some(.ConfirmRevert)
+            out.push(.Focus(.DialogCancel))
+        }
+    }
+}
+
+fn save_settings(mut s: app.State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.demo && !tools.save_settings(s.settings) { complain(mut s, "Les réglages n'ont pas pu être enregistrés.") }
+}
+
+fn add_project(mut s: app.State, path: str) -> Vec<app.Action> needs { std.sys.Fs, std.sys.Env } {
+    let known = false
+    for p in s.settings.projects { if p == path { known = true } }
+    if !known { s.settings.projects.push(path.clone()) }
+    save_settings(mut s)
+    let out = app.apply(mut s, .NewThread(path.clone()))
+    if !s.trusted(path) { app.ask_trust(mut s, path, mut out) }
+    out
+}
+
+fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Channel<contract.Job>], cmds_out: [std.sync.Channel<contract.Command>], reqs: std.sync.Channel<app.Req>, mut cmds: ui.Cmds<app.Msg>) needs { app.Native, std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    for action in move actions {
+        match move action {
+            .Start { slot, job } => {
+                let key = if s.demo || job.provider == .Claude { "" } else { tools.load_key(job.provider) }
+                let _ = jobs[slot].send(contract.Job { key, ..job })
+            }
+            .Tell { slot, cmd } => { let _ = cmds_out[slot].send(cmd.clone()) }
+            .SaveThread(id) => if !s.demo && s.thread(id) is .Some(i) {
+                if !tools.save_thread(s.threads[i]) { complain(mut s, "Ce fil n'a pas pu être enregistré. Vérifiez l'espace disque.") }
+            }
+            .SaveSettings => save_settings(mut s)
+            .Models => {
+                let _ = reqs.send(.Models(s.settings.gateway_url.clone()))
+                s.pending += 1
+            }
+            .ClaudeStatus => {
+                let _ = reqs.send(.ClaudeStatus)
+                s.pending += 1
+            }
+            .SignIn => {
+                let _ = reqs.send(.SignIn)
+                s.pending += 1
+            }
+            .Diff(cwd) => if s.git_request(cwd, .Diff(cwd.clone())) is .Some(req) {
+                let _ = reqs.send(req.clone())
+                s.pending += 1
+            }
+            .Revert { cwd, file, hunk, seen, confirmed } => if s.git_request(cwd, .Revert { cwd: cwd.clone(), file: file.clone(), hunk, seen: seen.clone(), confirmed }) is .Some(req) {
+                let _ = reqs.send(req.clone())
+                s.pending += 1
+            }
+            .PickFolder => {
+                let buf: Vec<u8> = Vec.filled(4096, 0)
+                let n = app.Native.pick_folder(mut buf)
+                if n > 0 {
+                    let path = std.text.from_utf8_lossy(buf.view_of()[0..n])
+                    let more = add_project(mut s, path)
+                    perform(mut s, move more, jobs, cmds_out, reqs, mut cmds)
+                }
+            }
+            .Copy(text) => s.clip_out = .Some(text.clone())
+            .Paste(field) => s.clip_in = .Some(field)
+            .OpenUrl(url) => app.Native.open_url(std.bytes.of_str(url))
+            .SaveKey { provider, key } => {
+                let name = if provider == .OpenCodeGo { "gokey" } else { "gwkey" }
+                // An empty key removes the saved one.
+                let removed = key.is_empty()
+                let ok = s.demo || tools.save_key(provider, key)
+                s.saved = if !ok { "!$name" } else if removed { "-$name" } else { name.clone() }
+            }
+            .Focus(at) => cmds.focus(match at {
+                .Composer => app.composer_id()
+                .Palette => app.panel_id().child("head").child("q")
+                .GoKey => app.panel_id().child("body").child("sections").child("gokey-box").child("gokey")
+                .DialogCancel => app.panel_id().child("actions").child("cancel")
+                .Rename(id) => app.rename_id(id)
+            })
+        }
+    }
+}
+
+/// Everything waiting on the channels, applied to the right thread.
+fn drain(mut s: app.State, events: [std.sync.Channel<contract.Event>], reps: std.sync.Channel<app.Rep>) -> Vec<app.Action> {
+    let out: Vec<app.Action> = []
+    if s.settle > 0 { s.settle -= 1 }
+    if s.notice_ticks > 0 { s.notice_ticks -= 1 }
+    for i in 0..events.len() {
+        while true {
+            let got = events[i].try_recv()
+            let .Ok(ev) = move got else { break }
+            s.settle = 3
+            for a in move app.apply_event(mut s, i, move ev) { out.push(move a) }
+        }
+    }
+    while true {
+        let got = reps.try_recv()
+        let .Ok(rep) = move got else { break }
+        s.settle = 3
+        on_rep(mut s, move rep, mut out)
+    }
+    out
+}
+
+fn shell(s: app.State, mut sh: ui.app.Shell<ui.app.Main, app.Msg>) {
+    let spec = ui.app.WindowSpec.standard(1200.0, 800.0)
+    spec.kind = .Standard { initial_size: ui.Size { w: 1200.0, h: 800.0 }, min: .Some(ui.Size { w: 900.0, h: 600.0 }) }
+    spec.theme = if s.dark() { .Dark } else { .Light }
+    spec.capacity = 2048
+    sh.window_with(ui.app.MAIN, "Tarocco", spec)
+    // The window wakes by itself only while something can arrive.
+    if !s.booted { sh.every("boot", std.time.millis(10), .Boot) }
+    if s.busy() { sh.every("poll", std.time.millis(30), .Tick) }
+    if s.settings.theme == "system" { sh.every("theme", std.time.millis(2000), .ThemePoll) }
+}
+
+/// What `pkg/ui` only lets us do between two turns: the clipboard and following the stream.
+fn after_turn(mut s: app.State, mut sh: ui.Window, mut scene: ui.Scene<app.Msg>) -> bool needs { ui.WindowHost } {
+    let redraw = false
+    if s.clip_out is .Some(text) {
+        let _ = sh.clipboard_write(text)
+        s.clip_out = .None
+    }
+    if s.clip_in is .Some(field) {
+        if sh.clipboard_read() is .Some(text) {
+            app.paste(mut s, field, text)
+            redraw = true
+        }
+        s.clip_in = .None
+    }
+    let id = app.thread_id()
+    if scene.rect_of(id) is .Some(view) && scene.rect_of(app.thread_end_id()) is .Some(end) {
+        let y = scene.scroll_of(id)
+        let below = end.y + end.h + 40.0 - (view.y + view.h)
+        s.stick = app.follows(s.stick, y, s.last_scroll, below)
+        if s.stick && below > 1.0 {
+            let _ = scene.eph.scroll_by(id, below, y + below, scene.now_ns)
+            y += below
+            redraw = true
+        }
+        s.last_scroll = y
+    }
+    redraw
+}
+
+fn start_state(demo: bool, theme: str) -> app.State needs { app.Native, std.sys.Fs, std.sys.Env } {
+    let s = if demo { app.demo_state() } else {
+        let fresh = app.State.new(tools.load_settings())
+        fresh.threads = tools.load_threads()
+        fresh
+    }
+    if !theme.is_empty() { s.settings.theme = theme.clone() }
+    // Calls cut off by a crash would otherwise spin for ever.
+    for i in 0..s.threads.len() { app.close_tools(mut s, i) }
+    s.system_dark = app.Native.system_dark() != 0
+    s
+}
+
+fn launch(demo: bool, theme: str) -> u8 needs { app.Native, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, llm.Http, tools.Dpapi } {
+    // Three lists rather than one struct per slot: a forked task may only borrow shareable
+    // values, which a `linear struct` of channels is not.
+    let jobs: Vec<std.sync.Channel<contract.Job>> = Vec.new_linear()
+    defer std.Vec.drain_with(move jobs) { move ch => std.sync.Channel.release(move ch) }
+    let cmds: Vec<std.sync.Channel<contract.Command>> = Vec.new_linear()
+    defer std.Vec.drain_with(move cmds) { move ch => std.sync.Channel.release(move ch) }
+    let events: Vec<std.sync.Channel<contract.Event>> = Vec.new_linear()
+    defer std.Vec.drain_with(move events) { move ch => std.sync.Channel.release(move ch) }
+    for _ in 0..app.SLOTS {
+        jobs.push_linear(std.sync.Channel.new(0))
+        cmds.push_linear(std.sync.Channel.new(0))
+        events.push_linear(std.sync.Channel.new(0))
+    }
+    let reqs: std.sync.Channel<app.Req> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move reqs)
+    let reps: std.sync.Channel<app.Rep> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move reps)
+    let s = start_state(demo, theme)
+    scope {
+        let workers = Vec.new_linear()
+        for i in 0..app.SLOTS { workers.push_linear(fork { engine_worker(jobs[i], cmds[i], events[i], demo) }) }
+        let server = fork {
+            while true {
+                let next = try reqs.recv()
+                let .Ok(req) = move next else { break }
+                let _ = reps.send(serve(req, demo))
+            }
+        }
+        let code = window(mut s, jobs.view_of(), cmds.view_of(), events.view_of(), reqs, reps)
+        // The window is gone: stop every engine, then let the workers' `recv` end.
+        for i in 0..app.SLOTS {
+            let _ = cmds[i].send(.Interrupt)
+            let _ = cmds[i].send(.Shutdown)
+            std.sync.Channel.close(cmds[i])
+            std.sync.Channel.close(jobs[i])
+        }
+        std.sync.Channel.close(reqs)
+        std.Vec.drain_with(move workers) { move task => std.tasks.Task.join_ok(move task) }
+        std.tasks.Task.join_ok(move server)
+        let cut = app.close_turns(mut s, events.view_of())
+        if !s.demo { for id in cut { if s.thread(id) is .Some(i) { let _ = tools.save_thread(s.threads[i]) } } }
+        code
+    }
+}
+
+fn window(mut s: app.State, jobs: [std.sync.Channel<contract.Job>], commands: [std.sync.Channel<contract.Command>], events: [std.sync.Channel<contract.Event>], reqs: std.sync.Channel<app.Req>, reps: std.sync.Channel<app.Rep>) -> u8 needs { app.Native, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    let r = ui.app.Runner.open<ui.app.Main, app.Msg>()
+    defer r.close()
+    let opened = false
+    let fonts = false
+    while r.next(
+        mut s,
+        { st, sh => shell(st, mut sh) },
+        { _, st, v => app.view(st, mut v) },
+        { mut st, move msg, mut cmds =>
+            st.now = std.time.wall_ns() / 1_000_000_000
+            let actions: Vec<app.Action> = match msg {
+                .Tick => drain(mut st, events, reps)
+                .ThemePoll => {
+                    st.system_dark = app.Native.system_dark() != 0
+                    []
+                }
+                .Boot => {
+                    st.booted = true
+                    let first: Vec<app.Action> = [.Models, .ClaudeStatus, .Focus(.Composer)]
+                    if st.thread(st.current) is .Some(i) { first.push(.Diff(st.threads[i].cwd.clone())) }
+                    first
+                }
+                _ => app.handle(mut st, move msg)
+            }
+            perform(mut st, move actions, jobs, commands, reqs, mut cmds)
+        },
+    ) {
+        opened = true
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let redraw = !fonts
+                if !fonts {
+                    blocks.fonts(mut lw.sh)
+                    fonts = true
+                }
+                if after_turn(mut s, mut lw.sh, mut lw.session.scene) || redraw {
+                    lw.session.scene.invalidate()
+                    lw.session.dirty = true
+                    r.wake_now()
+                }
+                r.restore_slot(ix, move lw)
+            }
+        }
+    }
+    if opened { 0 } else { 2 }
+}
+
+/// `app.exe --demo [light|dark]` fills the window with sample data: no account, nothing written.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, app.Native, llm.Http, tools.Dpapi } {
+        let args = std.os.args()
+        let demo = !args.is_empty() && args[0] == "--demo"
+        // A snapshot of the environment: the live one cannot be read from a forked worker.
+        provide { std.sys.Env.Snapshot } { launch(demo, if demo && args.len() > 1 { args[1].clone() } else { "" }) }
+    }
+}

@@ -1,0 +1,460 @@
+/// OpenAI Chat Completions over WinHTTP, SSE and the tool loop, for OpenCode Go and Open Gateway.
+namespace llm
+
+/// State of one thread's engine.
+struct Engine {
+    provider: contract.Provider
+    base: str
+    key: str
+    session: str
+    cwd: str
+    model: str
+    mode: contract.Mode
+    /// Applied at the next request.
+    next_model: str
+    next_mode: contract.Mode
+    wire: Vec<str>
+    /// Sent while a turn was running.
+    queued: str
+    /// "Always allow" answers, for this run only.
+    allowed: Set<str>
+    ids: Set<str>
+    stop: bool
+    quit: bool
+}
+
+fn engine_new(job: contract.Job) -> llm.Engine {
+    // OpenCode's key only ever goes to OpenCode.
+    let base: str = if job.provider is .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1" } else { job.base_url.trim() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let wire = history_messages(job.history)
+    let ids: Set<str> = Set.new<str>()
+    for m in job.history {
+        for part in m.parts {
+            if part is .Tool(t) { let _ = ids.insert(t.id.clone()) }
+        }
+    }
+    llm.Engine {
+        provider: job.provider, base, key: job.key.trim(), session: job.session.clone(), cwd: job.cwd.clone(),
+        model: job.model.clone(), mode: job.mode, next_model: job.model.clone(), next_mode: job.mode,
+        wire, queued: "", allowed: Set.new<str>(), ids, stop: false, quit: false,
+    }
+}
+
+fn engine_take(mut e: llm.Engine, move command: contract.Command) {
+    match move command {
+        .Send(text) => {
+            if !e.queued.is_empty() { e.queued.push("\n\n") }
+            e.queued.push(text)
+        }
+        .Interrupt => {
+            e.stop = true
+            e.queued = ""
+        }
+        .SetMode(mode) => {
+            e.next_mode = mode
+            // A stricter mode does not wait for the next request.
+            if strictness(mode) > strictness(e.mode) { e.mode = mode }
+        }
+        .SetModel(model) => e.next_model = model
+        .Shutdown => {
+            e.stop = true
+            e.quit = true
+        }
+        // An answer nobody waits for.
+        .Answer { request, allow, always } => {}
+    }
+}
+
+fn strictness(mode: contract.Mode) -> u64 {
+    match mode {
+        .AcceptEdits => 0
+        .Manual => 1
+        .Plan => 2
+    }
+}
+
+fn engine_poll(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>) {
+    while true {
+        match cmds.try_recv() {
+            .Ok(c) => engine_take(mut e, move c)
+            .Err(why) => {
+                if why is .Closed {
+                    e.stop = true
+                    e.quit = true
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Waits for a retry while still obeying commands.
+fn engine_pause(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, seconds: u64) {
+    for i in 0..seconds * 10 {
+        if e.stop { return }
+        match cmds.recv_timeout(100_000_000) {
+            .Ok(c) => engine_take(mut e, move c)
+            .Err(why) => {
+                if why is .Closed {
+                    e.stop = true
+                    e.quit = true
+                }
+            }
+        }
+    }
+}
+
+fn emit(events: std.sync.Channel<contract.Event>, move event: contract.Event) {
+    let _ = events.send(move event)
+}
+
+fn request_headers(provider: contract.Provider, key: str, session: str) -> Option<str> {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "text/event-stream"), ("Authorization", "Bearer $key")]
+    if provider is .OpenCodeGo { headers.push(("x-opencode-session", session.clone())) }
+    header_block(headers)
+}
+
+/// Waits for the next step of an exchange; 0 means the engine was told to stop.
+fn wait_step(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> i32 needs { llm.Http } {
+    while true {
+        engine_poll(mut e, cmds)
+        if e.stop { return 0 }
+        let step = llm.Http.next(h, 100)
+        if step != 0 { return step }
+    }
+    0
+}
+
+/// The body of an error answer, capped.
+fn error_body(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> str needs { llm.Http } {
+    let body = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(8192, 0)
+    while body.len() < 65536 && wait_step(mut e, cmds, h) == 2 {
+        let n = llm.Http.take(h, mut chunk)
+        body.push_bytes(chunk.view_of()[0..n])
+    }
+    try { std.text.from_utf8_slice(body.view_of())? } catch { _ => "" }
+}
+
+/// Reads the event stream into `reply`, showing text as it comes.
+fn read_stream(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, h: u64, mut reply: llm.Reply) needs { llm.Http } {
+    let sse = sse_new()
+    let chunk: Vec<u8> = Vec.filled(8192, 0)
+    while !reply.done && reply.error.is_empty() {
+        let step = wait_step(mut e, cmds, h)
+        if step != 2 { break }
+        let n = llm.Http.take(h, mut chunk)
+        let lines: Vec<str> = []
+        let shown: Vec<contract.Event> = []
+        let readable = try {
+            sse_feed(mut sse, chunk.view_of()[0..n], mut lines)?
+            for data in lines {
+                if !reply.done && reply.error.is_empty() { reply_apply(mut reply, data, mut shown)? }
+            }
+            true
+        } catch { _ => false }
+        for event in move shown { emit(events, move event) }
+        if !readable {
+            reply.error = "Réponse illisible du service. Relancez votre demande."
+            return
+        }
+    }
+    if e.stop { return }
+    if !reply.error.is_empty() {
+        let detail = redact(reply.error, e.key)
+        reply.error = if mentions_length(detail) { status_error(413, "") } else { "Le service a interrompu la réponse : $detail. Relancez votre demande." }
+    } else if !reply.done && reply.finish.is_empty() {
+        reply.error = "Connexion interrompue pendant la réponse. Relancez votre demande."
+    }
+}
+
+/// One request, retried on 429 and 5xx, before anything has been shown.
+fn exchange(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, body: str) -> llm.Reply needs { llm.Http } {
+    let reply = reply_new()
+    if e.key.is_empty() {
+        reply.error = "Aucune clé API. Ajoutez votre clé dans les réglages."
+        return reply
+    }
+    let .Some(address) = parse_url("${e.base}/chat/completions") else {
+        reply.error = "Adresse du service invalide. Utilisez une adresse en https:// dans les réglages."
+        return reply
+    }
+    let headers = request_headers(e.provider, e.key, e.session)
+    if headers.is_none() {
+        reply.error = "La clé API contient des caractères interdits. Collez-la à nouveau dans les réglages."
+        return reply
+    }
+    let head = headers ?? ""
+    for attempt in 0..4u64 {
+        let h: u64 = 0
+        try { h = http_open(address, "POST", head, body)? } catch {
+            llm.NetError { code } => {
+                reply.error = net_error(code)
+                return reply
+            }
+        }
+        let pause: u64 = 0
+        {
+            defer llm.Http.close(h)
+            let step = wait_step(mut e, cmds, h)
+            if e.stop { return reply }
+            if step < 0 {
+                reply.error = net_error(net_code(step))
+                return reply
+            }
+            let status = llm.Http.status(h).to_u64()
+            if status == 200 {
+                read_stream(mut e, cmds, events, h, mut reply)
+                return reply
+            }
+            let asked = llm.Http.retry_after(h).to_u64()
+            let detail = detail_of(error_body(mut e, cmds, h), e.key)
+            let again = (status == 429 || status >= 500) && attempt < 3 && asked <= 30
+            if !again {
+                reply.error = status_error(status, detail)
+                if asked > 30 { reply.error.push(" Nouvel essai possible dans ${(asked + 59) / 60} min.") }
+                return reply
+            }
+            pause = if asked > 0 { asked } else { 1u64 << attempt }
+        }
+        engine_pause(mut e, cmds, pause)
+        if e.stop { return reply }
+    }
+    reply
+}
+
+/// Ids tie results to calls, in the window too: providers that reuse or omit them get new ones.
+fn unique_ids(mut e: llm.Engine, mut calls: Vec<llm.Call>) {
+    for i in 0..calls.len() {
+        let id = calls[i].id.clone()
+        let n = e.ids.len()
+        while id.is_empty() || e.ids.contains(id) {
+            n += 1
+            id = "call_$n"
+        }
+        let _ = e.ids.insert(id.clone())
+        calls[i].id = id
+    }
+}
+
+fn started(call: llm.Call, state: contract.ToolState) -> contract.Event {
+    .ToolStart(contract.ToolCall { id: call.id.clone(), name: call.name.clone(), input: call.args.clone(), state, output: "", diff: "" })
+}
+
+fn within(path: str, root: str) -> bool {
+    let here = std.text.ascii_lower_str(path)
+    let top = std.text.ascii_lower_str(root)
+    here == top || here.starts_with(if top.ends_with("\\") { top.clone() } else { "$top\\" })
+}
+
+/// The card's short explanation; `root` is the real project folder.
+fn ask_reason(name: str, root: str, target: str, outside: bool) -> str {
+    if name == "shell" { return "Cette commande peut modifier des fichiers ou sortir du projet." }
+    if !outside { return "Cette action modifie un fichier du projet." }
+    if within(target, root) { "Fichier protégé : git, secrets ou réglages." } else { "La cible est hors du projet." }
+}
+
+/// Asks the window; false when refused, interrupted, or forbidden by a new mode meanwhile.
+/// `key` is what "always" remembers, "" for what is asked every time.
+fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call, key: str, target: str, outside: bool) -> bool needs { llm.Http, std.sys.Fs } {
+    // Unique across engines: a card left by a stopped one must never answer a new call.
+    let id = "ask-${llm.Http.serial()}"
+    let reason = ask_reason(call.name, tools.target("list", "{}", e.cwd), target, outside)
+    let diff = tools.preview(call.name, call.args, e.cwd)
+    emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff })
+    while !e.stop {
+        let command = try { cmds.recv()? } catch {
+            _ => {
+                e.stop = true
+                e.quit = true
+                break
+            }
+        }
+        match move command {
+            .Answer { request, allow, always } => {
+                if request == id {
+                    if allow && always && !key.is_empty() { let _ = e.allowed.insert(key.clone()) }
+                    return allow
+                }
+            }
+            other => engine_take(mut e, move other)
+        }
+        // A switch to a stricter mode takes back a card already on screen.
+        if tools.verdict(call.name, call.args, e.cwd, e.mode) is .Deny { break }
+    }
+    emit(events, .AskCancelled(id))
+    false
+}
+
+/// The verdict right before running: without the user's yes, only `Allow` runs.
+fn still_allowed(now: tools.Verdict, approved: bool) -> bool {
+    now == .Allow || (approved && now == .Ask)
+}
+
+/// Runs one call under its verdict and returns the text the model gets back.
+fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { llm.Http, std.sys.Fs, std.sys.Process } {
+    engine_poll(mut e, cmds)
+    let go = false
+    let approved = false
+    let announced = false
+    let refusal = "Not run: the user interrupted."
+    let forbidden = "Refused: this call is not allowed in the current mode."
+    // What the call pointed at when the user was asked about it.
+    let asked: Option<str> = .None
+    if !e.stop {
+        match tools.verdict(call.name, call.args, e.cwd, e.mode) {
+            .Allow => go = true
+            .Deny => refusal = forbidden
+            .Ask => {
+                let target = tools.target(call.name, call.args, e.cwd)
+                // `AcceptEdits` still asks only outside the project or for a guarded file.
+                let outside = call.name != "shell" && tools.verdict(call.name, call.args, e.cwd, .AcceptEdits) is .Ask
+                // "Always" holds while the same words reach the same place, never outside or guarded.
+                let key = if outside { "" } else { "${allow_key(call.name, call.args)}\n$target" }
+                asked = .Some(target.clone())
+                if e.allowed.contains(key) {
+                    go = true
+                } else {
+                    emit(events, started(call, .Waiting))
+                    announced = true
+                    go = ask(mut e, cmds, events, call, key, target, outside)
+                    refusal = if e.stop {
+                        "Not run: the user interrupted."
+                    } else if tools.verdict(call.name, call.args, e.cwd, e.mode) is .Deny {
+                        forbidden
+                    } else {
+                        "Refused by the user. Do not retry it; ask or propose something else."
+                    }
+                }
+                approved = go
+            }
+        }
+    }
+    if !announced { emit(events, started(call, .Running)) }
+    // Checked again right before running: the disk may have changed since the question or the
+    // first verdict.
+    if go && asked is .Some(target) && tools.target(call.name, call.args, e.cwd) != target {
+        go = false
+        refusal = "Not run: the target changed while waiting for the user's answer."
+    }
+    if go && !still_allowed(tools.verdict(call.name, call.args, e.cwd, e.mode), approved) {
+        go = false
+        refusal = "Not run: this call is no longer allowed."
+    }
+    let cwd = e.cwd.clone()
+    // Commands are still read while the tool runs, so that Interrupt and Shutdown stop it.
+    let done = if go {
+        tools.call(call.name, call.args, cwd) {
+            engine_poll(mut e, cmds)
+            e.stop
+        }
+    } else {
+        tools.Outcome { ok: false, output: refusal.clone(), diff: "" }
+    }
+    emit(events, .ToolEnd { id: call.id.clone(), ok: done.ok, output: done.output.clone(), diff: done.diff.clone() })
+    if done.output.is_empty() { "(no output)" } else { done.output.clone() }
+}
+
+/// Send, stream, run the tools, send their results, until the model stops.
+fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { llm.Http, std.sys.Fs, std.sys.Process } {
+    e.stop = false
+    e.wire.push(user_message(text))
+    for step in 0..50u64 {
+        engine_poll(mut e, cmds)
+        if e.stop { break }
+        e.model = e.next_model.clone()
+        e.mode = e.next_mode
+        let spec = tools.spec(e.mode)
+        let body = request_body(e.model, system_prompt(e.cwd, e.mode, spec), e.wire, spec)
+        let reply = exchange(mut e, cmds, events, body)
+        if reply.used { emit(events, .Usage { input: reply.input, output: reply.output, cost_usd: reply.cost }) }
+        if e.stop || !reply.error.is_empty() {
+            // Keep what was shown; calls of an unfinished answer are dropped, never run.
+            if !reply.text.is_empty() { e.wire.push(assistant_message(reply.text, "", [])) }
+            if e.stop { break }
+            // A message too long to send must not stay and poison every later request.
+            if step == 0 && reply.error.starts_with("Message trop long") { let _ = e.wire.pop() ?? "" }
+            emit(events, .TurnEnd { error: reply.error.clone() })
+            return
+        }
+        unique_ids(mut e, mut reply.calls)
+        if !reply.text.is_empty() || !reply.calls.is_empty() {
+            let reasoning = if reply.calls.is_empty() { "" } else { reply.reasoning.clone() }
+            e.wire.push(assistant_message(reply.text, reasoning, reply.calls))
+        }
+        if reply.calls.is_empty() {
+            let error = if reply.finish == "length" { "Réponse coupée : longueur maximale atteinte. Envoyez « continue » pour la suite." } else { "" }
+            emit(events, .TurnEnd { error: error.clone() })
+            return
+        }
+        for i in 0..reply.calls.len() {
+            let output = run_tool(mut e, cmds, events, reply.calls[i])
+            e.wire.push(tool_message(reply.calls[i].id, output))
+        }
+    }
+    engine_poll(mut e, cmds)
+    let error = if e.stop { "" } else { "Limite de 50 étapes atteinte. Envoyez « continue » pour poursuivre." }
+    emit(events, .TurnEnd { error: error.clone() })
+}
+
+/// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
+pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { llm.Http, std.sys.Fs, std.sys.Process } {
+    let e = engine_new(job)
+    while !e.quit {
+        if !e.queued.is_empty() {
+            let text = e.queued.clone()
+            e.queued = ""
+            turn(mut e, cmds, events, text)
+            continue
+        }
+        let command = try { cmds.recv()? } catch { _ => break }
+        engine_take(mut e, move command)
+    }
+}
+
+/// The body of a successful GET, waiting at most about 20 s.
+fn fetch_text(url: llm.Url, headers: str) -> Option<str> needs { llm.Http } {
+    let h: u64 = 0
+    try { h = http_open(url, "GET", headers, "")? } catch { _ => return .None }
+    defer llm.Http.close(h)
+    let body = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(8192, 0)
+    let idle: u64 = 0
+    while idle < 200 && body.len() < 8_000_000 {
+        let step = llm.Http.next(h, 100)
+        if step == 0 {
+            idle += 1
+        } else if step == 1 {
+            if llm.Http.status(h) != 200 { return .None }
+        } else if step == 2 {
+            let n = llm.Http.take(h, mut chunk)
+            body.push_bytes(chunk.view_of()[0..n])
+        } else if step == 3 {
+            return try { .Some(std.text.from_utf8_slice(body.view_of())?) } catch { _ => .None }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Lists the chat models of an HTTP provider; an empty list when it cannot be reached.
+pub fn models(provider: contract.Provider, base_url: str, key: str) -> Vec<contract.Model> needs { llm.Http } {
+    let address: str = base_url.trim()
+    while address.ends_with("/") { address = address[0..address.len() - 1].clone() }
+    let headers: Vec<(str, str)> = []
+    match provider {
+        .Claude => return []
+        // OpenCode's list is public and lives outside the chat base: no key.
+        .OpenCodeGo => address = "https://opencode.ai/inference/go/v1"
+        // A compatible server of the user's own may want the key even here.
+        .OpenGateway => if !key.trim().is_empty() { headers.push(("Authorization", "Bearer ${key.trim()}")) }
+    }
+    let .Some(url) = parse_url("$address/models") else { return [] }
+    let .Some(head) = header_block(headers) else { return [] }
+    match fetch_text(url, head) {
+        .Some(body) => parse_models(provider, body)
+        .None => []
+    }
+}

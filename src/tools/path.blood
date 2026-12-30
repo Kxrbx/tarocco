@@ -1,0 +1,197 @@
+/// Where a path written by the model really leads.
+namespace tools
+
+/// A path split into its root (`C:` or `\\server\share`) and plain components.
+priv struct Lex { root: str, parts: Vec<str> }
+
+priv struct Target {
+    /// Canonical absolute path: every operation uses this one, never the model's text.
+    path: str
+    /// Relative to the project with `/` when inside, else the canonical path.
+    rel: str
+    /// The same for the path as written, before links were followed.
+    named: str
+    inside: bool
+}
+
+/// Windows path comparison ignores ASCII letter case.
+priv fn low(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn under(path: str, dir: str) -> bool {
+    path == dir || path.starts_with(if dir.ends_with("\\") { dir.clone() } else { "$dir\\" })
+}
+
+priv fn join(l: Lex, count: u64) -> str {
+    let out = "${l.root}\\"
+    for i in 0..count {
+        if i > 0 { out.push("\\") }
+        out.push(l.parts[i])
+    }
+    out
+}
+
+priv fn lex_path(l: Lex) -> str { join(l, l.parts.len()) }
+
+/// Device names Windows opens whatever folder or extension they carry.
+priv fn reserved(part: str) -> bool {
+    let stem = low(part.split(".")[0].clone()).trim_end()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" || stem == "clock$" {
+        return true
+    }
+    if !(stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    let n = stem[3..].clone()
+    n == "¹" || n == "²" || n == "³" || (n.len() == 1 && n.byte(0) >= '0' && n.byte(0) <= '9')
+}
+
+/// A name Windows would not silently turn into another one: no stream, wildcard,
+/// trailing dot or space, or device name.
+priv fn plain_name(part: str) -> bool {
+    for bad in [":", "*", "?", "\"", "<", ">", "|"] {
+        if part.contains(bad) { return false }
+    }
+    !part.ends_with(".") && !part.ends_with(" ") && !reserved(part)
+}
+
+/// Syntax only, no disk access. `cwd` is "" when `raw` must already be absolute.
+priv fn lexical(cwd: str, raw: str) -> Option<Lex> {
+    if raw.len() == 0 || raw.len() > 4000 { return .None }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 32 { return .None }
+    }
+    let p = raw.replace("/", "\\")
+    let root = ""
+    let rest = ""
+    if p.starts_with("\\\\") {
+        let bits = p.split("\\")
+        // `\\?\` and `\\.\` reach devices and skip Windows' own normalisation.
+        if bits.len() < 4 || bits[2] == "?" || bits[2] == "." || !plain_name(bits[2]) || bits[3].len() == 0 { return .None }
+        root = "\\\\${bits[2]}\\${bits[3]}"
+        rest = p[root.len()..].clone()
+    } else if p.len() >= 2 && p.byte(1) == ':' {
+        let d = p.byte(0) | 32
+        // `C:name` means "relative to the current folder of drive C": ambiguous, refused.
+        if d < 'a' || d > 'z' || p.len() < 3 || p.byte(2) != '\\' { return .None }
+        root = p[0..2].clone()
+        rest = p[3..].clone()
+    } else {
+        if cwd.len() == 0 { return .None }
+        let base = lexical("", cwd)?
+        if p.starts_with("\\") {
+            root = base.root.clone()
+            rest = p
+        } else {
+            return lexical("", "${lex_path(base)}\\$p")
+        }
+    }
+    let parts: Vec<str> = []
+    for c in rest.split("\\") {
+        if c == "" || c == "." { continue }
+        if c == ".." {
+            if parts.len() > 0 { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        if !plain_name(c) { return .None }
+        parts.push(c.clone())
+    }
+    .Some(Lex { root, parts })
+}
+
+/// The spelling of `name` as the folder lists it, whatever its letter case.
+priv fn listed(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { _ => return .None }
+    for e in entries {
+        if low(e.name) == low(name) { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+/// Replaces every symbolic link and junction below the first `trusted` components by its target,
+/// one level at a time, so that a remote target is refused before anything goes through it.
+priv fn follow(move l: Lex, trusted: u64, depth: u64) -> Option<Lex> needs { std.sys.Fs } {
+    for i in trusted..l.parts.len() {
+        let here = join(l, i + 1)
+        let link = false
+        let missing = false
+        let failed = false
+        try {
+            link = std.sys.Fs.stat(here)?.kind is .Symlink
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound | .NotDir { missing = true } else { failed = true }
+            }
+        }
+        if failed { return .None }
+        if missing { break }
+        // It exists under a name its folder does not list: a short (8.3) alias such as `GIT~1`.
+        if l.parts[i].contains("~") && listed(join(l, i), l.parts[i]) is .None { return .None }
+        if !link { continue }
+        if depth >= 16 { return .None }
+        let to = try { std.sys.Fs.read_link(here)? } catch { _ => "" }
+        if to == "" || to.starts_with("\\\\") || to.starts_with("//") { return .None }
+        let next = lexical(join(l, i), to)?
+        for j in i + 1..l.parts.len() { next.parts.push(l.parts[j].clone()) }
+        return follow(move next, 0, depth + 1)
+    }
+    .Some(move l)
+}
+
+/// Part of `path` below `dir`, with `/`; None when it is not below. Letter case is ignored.
+priv fn below(path: str, dir: str) -> Option<str> {
+    if !under(low(path), low(dir)) { return .None }
+    let rest = path[dir.len()..].clone()
+    let rel = rest.replace("\\", "/")
+    .Some(if rel.starts_with("/") { rel[1..].clone() } else { rel })
+}
+
+/// None means "refuse": bad syntax, unreachable or remote target, or no project folder.
+priv fn resolve(cwd: str, raw: str) -> Option<Target> needs { std.sys.Fs } {
+    let base = lexical("", cwd)?
+    let base_text = lex_path(base)
+    // Where the project folder really is, if it is itself reached through a link.
+    let project = follow(lexical("", cwd)?, 0, 0)?
+    let root = lex_path(project)
+    let folder = try { std.sys.Fs.stat(root)?.kind is .Dir } catch { _ => false }
+    if !folder { return .None }
+    let l = lexical(base_text, raw)?
+    let written = lex_path(l)
+    let local = under(low(written), low(base_text))
+    // Opening a UNC path already sends the user's Windows credentials to that server.
+    if written.starts_with("\\\\") && !local { return .None }
+    let named = if local { low(below(written, base_text) ?? "") } else { low(written) }
+    let trusted: u64 = 0
+    if local {
+        trusted = project.parts.len()
+        for i in base.parts.len()..l.parts.len() { project.parts.push(l.parts[i].clone()) }
+    }
+    let followed = if local { follow(move project, trusted, 0)? } else { follow(move l, 0, 0)? }
+    // Keep the existing file's own letter case, so that writing it does not rename it.
+    if followed.parts.len() > trusted {
+        let last = followed.parts.len() - 1
+        if listed(join(followed, last), followed.parts[last]) is .Some(name) { followed.parts[last] = name.clone() }
+    }
+    let path = lex_path(followed)
+    let inside = under(low(path), low(root))
+    let rel = if inside { below(path, root) ?? "" } else { path.clone() }
+    .Some(Target { path, rel, named, inside })
+}
+
+/// Where credentials live, for a project as wide as the home folder.
+priv fn secret(part: str) -> bool {
+    match part {
+        ".ssh" | ".aws" | ".azure" | ".gnupg" | ".kube" | "appdata" => true
+        ".credentials.json" | ".claude.json" | ".git-credentials" | ".netrc" | ".npmrc" => true
+        _ => false
+    }
+}
+
+/// Parts of a path that are never touched without asking.
+priv fn guarded(rel: str, writing: bool) -> bool {
+    for part in low(rel).replace("\\", "/").split("/") {
+        if part == ".git" || part.starts_with(".env") || secret(part.clone()) || (writing && part == ".claude") { return true }
+    }
+    false
+}
+
+/// Our own settings, keys and threads (%APPDATA%\BloodAgent): a model must not reach them
+/// unnoticed. Matched by shape, because `std.sys.Env` cannot be used in the engine's worker.
+priv fn in_data_dir(path: str) -> bool { low(path).contains("\\appdata\\roaming\\bloodagent") }

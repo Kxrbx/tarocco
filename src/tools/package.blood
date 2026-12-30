@@ -1,0 +1,11 @@
+Package {
+    name: "tools"
+    deps: [
+        Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["ba_dpapi"]
+        windows: Link { c_sources: ["native.c"], libs: ["crypt32"] }
+    }
+}

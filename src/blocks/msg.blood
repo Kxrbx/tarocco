@@ -1,0 +1,50 @@
+/// Every message the window can receive. Shared by `blocks` (draws) and `app` (updates).
+namespace blocks
+
+pub enum Msg {
+    Draft(str)
+    Send
+    Stop
+    Poll
+    NewThread(str)
+    OpenThread(str)
+    RenameThread { id: str, title: str }
+    ArchiveThread(str)
+    SearchThreads(str)
+    AddProject
+    /// The user trusts this project folder: its own agent settings and hooks may run.
+    TrustProject(str)
+    ToggleSidebar
+    ShowTab(blocks.Tab)
+    PickModel { provider: contract.Provider, id: str }
+    PickMode(contract.Mode)
+    OpenPopup(blocks.Popup)
+    ClosePopup
+    PaletteQuery(str)
+    PaletteRun(u64)
+    /// Expand or collapse a tool row, a reasoning block or a run, by its stable id.
+    ToggleFold(str)
+    Answer { request: str, allow: bool, always: bool }
+    /// Keep or revert one hunk of a changed file.
+    KeepHunk { file: str, hunk: u64 }
+    RevertHunk { file: str, hunk: u64 }
+    Copy(str)
+    OpenLink(str)
+    SetKey { provider: contract.Provider, key: str }
+    SaveKey(contract.Provider)
+    RemoveKey(contract.Provider)
+    /// Second click for a revert that deletes a file git does not know.
+    ConfirmRevert
+    SetBaseUrl(str)
+    SignInClaude
+    SetTheme(blocks.ThemeMode)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Chat, Diff }
+
+@derive(Copy, Eq, Show)
+pub enum Popup { Models, Modes, Palette, Settings, Trust, ConfirmRevert }
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { System, Light, Dark }

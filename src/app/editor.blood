@@ -1,0 +1,161 @@
+// Multi-line text editing: `pkg/ui` only edits single-line fields, so the composer and the
+// masked key fields keep their own text, caret and selection here. Offsets are bytes.
+namespace app
+
+pub struct Editor {
+    text: str = ""
+    caret: u64 = 0
+    anchor: u64 = 0
+    /// IME text not yet committed; drawn at the caret.
+    compose: str = ""
+    undo: Vec<app.Snapshot> = []
+}
+
+pub struct Snapshot { text: str, caret: u64 }
+
+pub struct Line { start: u64, end: u64 }
+
+pub fn Editor.clear(mut e: app.Editor) { e = app.Editor {} }
+
+pub fn Editor.low(e: app.Editor) -> u64 { std.num.min<u64>(e.caret, e.anchor) }
+pub fn Editor.high(e: app.Editor) -> u64 { std.num.max<u64>(e.caret, e.anchor) }
+pub fn Editor.selected(e: app.Editor) -> str { e.text[e.low()..e.high()].clone() }
+
+/// Puts the caret at `at` (snapped to a grapheme); `extend` keeps the anchor.
+pub fn Editor.place(mut e: app.Editor, at: u64, extend: bool) {
+    e.caret = ui.doc.boundary(e.text, std.num.min<u64>(at, e.text.len), .Before)
+    if !extend { e.anchor = e.caret }
+}
+
+fn Editor.splice(mut e: app.Editor, lo: u64, hi: u64, add: str) {
+    if e.undo.len() >= 64 { let _ = e.undo.remove(0) ?? app.Snapshot { text: "", caret: 0 } }
+    e.undo.push(app.Snapshot { text: e.text.clone(), caret: e.caret })
+    let out: str = ""
+    out.push(e.text[0..lo])
+    out.push(add)
+    out.push(e.text[hi..e.text.len])
+    e.text = out
+    e.caret = lo + add.len
+    e.anchor = e.caret
+}
+
+pub fn Editor.insert(mut e: app.Editor, add: str) {
+    e.compose = ""
+    let clean = add.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    if clean.is_empty() { return }
+    e.splice(e.low(), e.high(), clean)
+}
+
+/// The next caret stop to the left or right, by character or by word.
+pub fn Editor.stop(e: app.Editor, from: u64, right: bool, word: bool) -> u64 {
+    let at = from
+    let seen = false
+    while true {
+        if right && at >= e.text.len { break }
+        if !right && at == 0 { break }
+        let next = if right { ui.doc.boundary(e.text, at + 1, .After) } else { ui.doc.boundary(e.text, at - 1, .Before) }
+        if !word { return next }
+        let c = e.text[std.num.min<u64>(at, next)..std.num.max<u64>(at, next)].clone()
+        let space = c == " " || c == "\n"
+        if seen && space { break }
+        if !space { seen = true }
+        at = next
+    }
+    at
+}
+
+pub fn Editor.delete(mut e: app.Editor, forward: bool, word: bool) {
+    let lo = e.low()
+    let hi = e.high()
+    if lo == hi {
+        if forward { hi = e.stop(lo, true, word) } else { lo = e.stop(hi, false, word) }
+    }
+    if lo < hi { e.splice(lo, hi, "") }
+}
+
+pub fn Editor.step(mut e: app.Editor, right: bool, word: bool, extend: bool) {
+    if !extend && e.caret != e.anchor && !word {
+        e.place(if right { e.high() } else { e.low() }, false)
+        return
+    }
+    e.place(e.stop(e.caret, right, word), extend)
+}
+
+pub fn Editor.select_all(mut e: app.Editor) {
+    e.anchor = 0
+    e.caret = e.text.len
+}
+
+pub fn Editor.revert(mut e: app.Editor) {
+    if e.undo.is_empty() { return }
+    let last = e.undo.pop() ?? app.Snapshot { text: "", caret: 0 }
+    e.text = last.text.clone()
+    e.caret = last.caret
+    e.anchor = last.caret
+}
+
+/// Greedy word wrap to `width`; `measure` gives the drawn width of a piece of text.
+pub fn wrap(text: str, width: f32, measure: str -> f32) -> Vec<app.Line> {
+    let lines: Vec<app.Line> = []
+    let para: u64 = 0
+    while true {
+        let end = para
+        while end < text.len && text.byte(end) != 10 { end += 1 }
+        let start = para
+        while start < end && measure(text[start..end].clone()) > width {
+            let fit = start
+            let space = start
+            let at = start
+            while at < end {
+                let next = ui.doc.boundary(text, at + 1, .After)
+                if measure(text[start..next].clone()) > width { break }
+                at = next
+                fit = next
+                if text.byte(next - 1) == 32 { space = next }
+            }
+            let cut = if space > start { space } else if fit > start { fit } else { ui.doc.boundary(text, start + 1, .After) }
+            lines.push(app.Line { start, end: cut })
+            start = cut
+        }
+        lines.push(app.Line { start, end })
+        if end >= text.len { break }
+        para = end + 1
+    }
+    lines
+}
+
+/// The index of the line that holds the caret.
+/// `wrap` for a file path: lines break after a separator, and inside a name only when the name
+/// alone is wider than the line.
+pub fn wrap_path(path: str, width: f32, measure: str -> f32) -> Vec<app.Line> {
+    let out: Vec<app.Line> = []
+    let start: u64 = 0
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at <= path.len {
+        let end = at == path.len
+        // One whole character: a slice inside "é" traps.
+        let next = if end { at + 1 } else { ui.doc.boundary(path, at + 1, .After) }
+        if end || path[at..next] == "\\" || path[at..next] == "/" {
+            let to = if end { at } else { next }
+            if cut > start && measure(path[start..to].clone()) > width {
+                out.push(app.Line { start, end: cut })
+                start = cut
+            }
+            if measure(path[start..to].clone()) > width {
+                for l in app.wrap(path[start..to].clone(), width, measure) { out.push(app.Line { start: start + l.start, end: start + l.end }) }
+                start = to
+            }
+            cut = to
+        }
+        at = next
+    }
+    if start < path.len || out.is_empty() { out.push(app.Line { start, end: path.len }) }
+    out
+}
+
+pub fn line_of(lines: Vec<app.Line>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..lines.len() { if lines[i].start <= at { found = i } }
+    found
+}

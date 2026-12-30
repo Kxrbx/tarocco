@@ -1,0 +1,773 @@
+namespace tools
+
+// Every test works inside a fresh temporary folder; APPDATA is redirected there.
+
+priv fn sh(folder: str, line: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command.win_shell("cmd.exe", line)
+    std.sys.in_dir(mut cmd, folder)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let slash = std.text.rfind(path, "\\")?
+    std.sys.Fs.make_dir_all(path[0..slash].clone())?
+    std.sys.write_text(path, text)?
+}
+
+priv fn get(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn arg_path(path: str) -> str { "{\"path\":${std.json.encode(path.clone())}}" }
+
+priv fn verdict_of(name: str, path: str, cwd: str, mode: contract.Mode) -> tools.Verdict needs { std.sys.Fs } {
+    let input = "{\"path\":${std.json.encode(path.clone())},\"content\":\"x\",\"old_string\":\"a\",\"new_string\":\"b\",\"pattern\":\"a\"}"
+    verdict(name, input, cwd, mode)
+}
+
+priv fn fake_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("APPDATA", "$root\\appdata")])?
+}
+
+test "path escapes, with a real junction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_paths")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\proj"
+        put("$p\\a.txt", "a")?
+        put("$p\\sub\\b.txt", "b")?
+        put("$p\\.git\\config", "c")?
+        put("$p\\.env", "SECRET=1")?
+        put("$root\\outside\\secret.txt", "s")?
+        put("$root\\proj2\\near.txt", "n")?
+        sh(p, "mklink /J out \"$root\\outside\"")?
+        sh(p, "mklink /J back \"$p\\sub\"")?
+        sh(p, "mklink /J gitalias \"$p\\.git\"")?
+        sh(p, "mklink /J dangling \"$root\\gone\"")?
+
+        for allowed in ["a.txt", "A.TXT", "sub/b.txt", "sub\\..\\a.txt", "back\\b.txt", "$p\\a.txt", "new\\file.txt", "."] {
+            std.test.assert_eq("allow $allowed", verdict_of("read", allowed, p, .Manual), Verdict.Allow)
+        }
+        for asked in [
+            "out\\secret.txt", "out/new.txt", "..\\outside\\secret.txt", "sub\\..\\..\\outside\\secret.txt",
+            "$root\\proj2\\near.txt", "..\\proj2\\near.txt", "C:\\Windows\\win.ini", "\\Windows\\win.ini",
+            "dangling\\x.txt", ".git/config", ".GIT\\config", "gitalias\\config", ".env", ".Env.local", "sub\\.env",
+        ] {
+            std.test.assert_eq("ask $asked", verdict_of("read", asked, p, .AcceptEdits), Verdict.Ask)
+        }
+        for denied in [
+            "", "C:a.txt", "\\\\server\\share\\x", "//server/share/x", "\\\\?\\C:\\Windows", "\\\\.\\pipe\\x",
+            "a.txt:stream", "a.txt::$$DATA", "CON", "sub\\nul.txt", "com1", "Lpt9.log", "aux ", ".git.\\config",
+            ".env ", "a.txt.", "...", "*.txt", "a\nb",
+        ] {
+            std.test.assert_eq("deny $denied", verdict_of("read", denied, p, .AcceptEdits), Verdict.Deny)
+            assert !plain("read", arg_path(denied), p).ok
+        }
+        // A short (8.3) alias must not get around the `.git` rule, when the volume makes them.
+        if exists("$p\\GIT~1\\config") {
+            assert verdict_of("read", "GIT~1\\config", p, .Manual) != .Allow
+        }
+        // The project folder itself reached through a junction stays the project.
+        sh(root, "mklink /J door \"$p\"")?
+        std.test.assert_eq("linked project", verdict_of("read", "a.txt", "$root\\door", .Manual), Verdict.Allow)
+        std.test.assert_eq("no project", verdict_of("read", "a.txt", "$root\\nowhere", .Manual), Verdict.Deny)
+        std.test.assert_eq("relative cwd", verdict_of("read", "a.txt", "proj", .Manual), Verdict.Deny)
+
+        // Searches never follow a link out, and skip secrets and `.git`.
+        let found = plain("grep", "{\"pattern\":\".\"}", p)
+        assert found.ok && found.output.contains("a.txt:1: a")
+        assert !found.output.contains("secret") && !found.output.contains("SECRET") && !found.output.contains(".git")
+        let listed = plain("glob", "{\"pattern\":\"*.txt\"}", p)
+        assert listed.output.contains("sub/b.txt") && !listed.output.contains("secret")
+        assert plain("glob", "{\"pattern\":\"sub/**/*.{txt,md}\"}", p).output == "sub/b.txt\n"
+        assert plain("grep", "{\"pattern\":\"SECRET\",\"path\":\".env\"}", p).output.contains("SECRET=1")
+    }
+}
+
+test "verdict table" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("ba_verdict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\proj"
+        put("$p\\a.txt", "a")?
+        let modes: [contract.Mode] = [.Manual, .AcceptEdits, .Plan]
+        for mode in modes {
+            for name in ["read", "list", "glob", "grep"] {
+                std.test.assert_eq("$name in", verdict_of(name, "a.txt", p, mode), Verdict.Allow)
+                std.test.assert_eq("$name out", verdict_of(name, "..\\z", p, mode), Verdict.Ask)
+            }
+            for name in ["write", "edit"] {
+                let inside: tools.Verdict = match mode {
+                    .Manual => .Ask
+                    .AcceptEdits => .Allow
+                    .Plan => .Deny
+                }
+                let other: tools.Verdict = if mode == .Plan { .Deny } else { .Ask }
+                std.test.assert_eq("$name in", verdict_of(name, "a.txt", p, mode), inside)
+                std.test.assert_eq("$name out", verdict_of(name, "..\\z", p, mode), other)
+                for guarded_path in [".env", ".git/hooks/pre-commit", ".claude/settings.json"] {
+                    std.test.assert_eq("$name $guarded_path", verdict_of(name, guarded_path, p, mode), other)
+                }
+            }
+            let shell: tools.Verdict = if mode == .Plan { .Deny } else { .Ask }
+            std.test.assert_eq("shell", verdict("shell", "{\"command\":\"dir\"}", p, mode), shell)
+            std.test.assert_eq("unknown", verdict("delete", "{\"path\":\"a.txt\"}", p, mode), Verdict.Deny)
+        }
+        for bad in [
+            "not json", "[]", "{}", "{\"path\":1}", "{\"path\":\"a\",\"path\":\"b\"}",
+        ] {
+            std.test.assert_eq("bad $bad", verdict("read", bad, p, .AcceptEdits), Verdict.Deny)
+        }
+        std.test.assert_eq("write without content", verdict("write", "{\"path\":\"a.txt\"}", p, .AcceptEdits), Verdict.Deny)
+        std.test.assert_eq("empty command", verdict("shell", "{\"command\":\" \"}", p, .Manual), Verdict.Deny)
+        std.test.assert_eq("other shell", verdict("shell", "{\"command\":\"x\",\"shell\":\"bash\"}", p, .Manual), Verdict.Deny)
+        // Our own data folder, even when it lies inside the project.
+        let data = "$root\\AppData\\Roaming"
+        std.sys.Fs.make_dir_all(data)?
+        std.test.assert_eq("data folder", verdict_of("read", "BloodAgent\\settings.json", data, .AcceptEdits), Verdict.Ask)
+    }
+}
+
+/// A call nobody interrupts.
+priv fn plain(name: str, input: str, cwd: str) -> tools.Outcome needs { std.sys.Fs, std.sys.Process } {
+    call(name, input, cwd) { false }
+}
+
+test "spec is valid JSON and Plan only reads" {
+    let modes: [contract.Mode] = [.Manual, .AcceptEdits, .Plan]
+    for mode in modes {
+        let text = spec(mode)
+        let defs: Vec<SpecProbe> = std.json.decode(text)?
+        assert defs.len() == (if mode == .Plan { 4 } else { 7 })
+        assert text.contains("\"write\"") == (mode != .Plan)
+    }
+}
+
+@derive(std.Json)
+priv struct SpecProbe { r#type: str }
+
+test "read, write and edit keep line endings and encoding" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        let file = "$p\\Notes é.txt"
+
+        let made = plain("write", "{\"path\":\"Notes é.txt\",\"content\":\"one\\ntwo\\n\"}", p)
+        assert made.ok && get(file)? == "one\ntwo\n"
+        assert made.diff.contains("--- /dev/null") && made.diff.contains("+two\n")
+
+        put(file, "one\r\ntwo\r\nthree\r\n")?
+        let edited = plain("edit", "{\"path\":\"notes é.txt\",\"old_string\":\"one\\ntwo\",\"new_string\":\"1\\n2\"}", p)
+        assert edited.ok && get(file)? == "1\r\n2\r\nthree\r\n"
+        assert edited.diff.contains("-one\n-two\n+1\n+2\n three\n") && !edited.diff.contains("\r")
+        assert plain("write", "{\"path\":\"Notes é.txt\",\"content\":\"a\\nb\\n\"}", p).ok && get(file)? == "a\r\nb\r\n"
+
+        // 0, 1 and 2 matches, overlapping ones included.
+        put(file, "aaa\nx\n")?
+        let none = plain("edit", "{\"path\":\"Notes é.txt\",\"old_string\":\"zzz\",\"new_string\":\"y\"}", p)
+        assert !none.ok && none.output.contains("not found")
+        let twice = plain("edit", "{\"path\":\"Notes é.txt\",\"old_string\":\"aa\",\"new_string\":\"y\"}", p)
+        assert !twice.ok && twice.output.contains("2 times")
+        assert get(file)? == "aaa\nx\n"
+        assert plain("edit", "{\"path\":\"Notes é.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}", p).ok
+        assert get(file)? == "aaa\ny\n"
+
+        assert plain("read", "{\"path\":\"Notes é.txt\",\"offset\":2}", p).output == "2\ty\n"
+
+        std.sys.Fs.write("$p\\bom.txt", [0xef, 0xbb, 0xbf, 'a', '\n'])?
+        assert plain("edit", "{\"path\":\"bom.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", p).ok
+        assert std.sys.Fs.read("$p\\bom.txt")?.view_of().eq([0xef, 0xbb, 0xbf, 'b', '\n'])
+        std.sys.Fs.write("$p\\wide.txt", [0xff, 0xfe, 'a', 0, 0xe9, 0])?
+        assert plain("edit", "{\"path\":\"wide.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", p).ok
+        assert std.sys.Fs.read("$p\\wide.txt")?.view_of().eq([0xff, 0xfe, 'b', 0, 0xe9, 0])
+        // Latin-1 and binary content is never rewritten.
+        std.sys.Fs.write("$p\\latin.txt", ['a', 0xe9, '\n'])?
+        assert !plain("edit", "{\"path\":\"latin.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", p).ok
+        assert !plain("write", "{\"path\":\"latin.txt\",\"content\":\"b\"}", p).ok
+        std.sys.Fs.write("$p\\blob.bin", [0, 1, 2])?
+        assert !plain("read", "{\"path\":\"blob.bin\"}", p).ok
+        assert !plain("write", "{\"path\":\"blob.bin\",\"content\":\"b\"}", p).ok
+        assert std.sys.Fs.read("$p\\latin.txt")?.view_of().eq(['a', 0xe9, '\n'])
+        assert plain("list", "{}", p).output.contains("blob.bin\n")
+    }
+}
+
+test "unified diff" {
+    assert unified("a\n", "a\n", "f", true) == ""
+    let two = unified("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", "1\nB\n3\n4\n5\n6\n7\n8\n9\n10\nK\n12\n", "f", true)
+    std.test.assert_eq("two hunks", two, "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n 1\n-2\n+B\n 3\n 4\n 5\n@@ -8,5 +8,5 @@\n 8\n 9\n 10\n-11\n+K\n 12\n")
+    assert unified("a", "a\n", "f", true).contains("-a\n\\ No newline at end of file\n+a\n")
+    assert unified("", "x\ny\n", "f", false).contains("@@ -0,0 +1,2 @@\n+x\n+y\n")
+}
+
+test "shell: accents, exit code, and the whole tree stops on timeout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_shell")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        let said = plain("shell", "{\"command\":\"echo 'héllo'; (Get-Location).Path\"}", p)
+
+        assert said.ok && said.output.contains("héllo") && said.output.contains(p)
+        let cmd = plain("shell", "{\"command\":\"echo héllo& exit 3\",\"shell\":\"cmd\"}", p)
+
+        assert !cmd.ok && cmd.output.contains("héllo") && cmd.output.contains("3")
+        let slow = "{\"command\":\"Start-Process -WindowStyle Hidden cmd.exe '/c ping -n 6 127.0.0.1 >nul & echo x > late.txt'; Start-Sleep 30\",\"timeout_ms\":3000}"
+        let stopped = plain("shell", slow, p)
+        assert !stopped.ok && stopped.output.contains("stopped")
+        assert plain("shell", "{\"command\":\"Start-Sleep 7\"}", p).ok
+        assert !exists("$p\\late.txt")
+        // A program planted in the project is not picked up by its bare name.
+        put("$p\\chcp.bat", "@echo planted> planted.txt\r\n")?
+        put("$p\\tool.cmd", "@echo planted> planted.txt\r\n")?
+        assert !plain("shell", "{\"command\":\"tool\",\"shell\":\"cmd\"}", p).ok
+        assert !exists("$p\\planted.txt")
+        // Trailing spaces survive a read, so that `edit` can match them.
+        put("$p\\s.txt", "a  \r\n")?
+        assert plain("read", "{\"path\":\"s.txt\"}", p).output == "1\ta  \n"
+    }
+}
+
+test "stop: the command's whole tree ends at once, searches end too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("ba_stop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        // Writes the pid of a child it started, then waits far longer than the test.
+        let long = "{\"command\":\"echo started; $$c = Start-Process -PassThru -WindowStyle Hidden ping.exe '-n 60 127.0.0.1'; Set-Content pid.tmp $$c.Id; Rename-Item pid.tmp pid.txt; Start-Sleep 60\"}"
+        let asked: u64 = 0
+        let said = call("shell", long, p) {
+            if asked == 0 && exists("$p\\pid.txt") { asked = std.sys.Clock.now() }
+            asked != 0
+        }
+
+        assert asked != 0 && std.sys.Clock.now() - asked < 1_500_000_000
+        assert !said.ok && said.output.contains("Stopped by the user") && said.output.contains("started")
+        let child = std.num.parse_u64(get("$p\\pid.txt")?.trim())?
+        std.sys.Clock.sleep(std.time.millis(200))
+        // Signal 0 only asks whether the process exists.
+        let gone = try { std.sys.Process.kill(child, 0)?; false } catch { _ => true }
+        assert gone
+        put("$p\\a.txt", "needle\n")?
+        let grep = call("grep", "{\"pattern\":\"needle\"}", p) { true }
+        assert !grep.ok && grep.output.contains("Stopped")
+        let glob = call("glob", "{\"pattern\":\"*.txt\"}", p) { true }
+        assert !glob.ok && glob.output.contains("Stopped")
+        // Output is complete when it comes in several pieces.
+        let pieces = plain("shell", "{\"command\":\"foreach ($$b in 0..3) { foreach ($$i in 0..499) { 'line ' + ($$b * 500 + $$i) }; Start-Sleep -Milliseconds 200 }\"}", p)
+        let want = ""
+        for i in 0..2000u64 { want.push("line $i\r\n") }
+        assert pieces.ok && pieces.output == "$want\n[code(0)]"
+        // Nothing is lost when a command writes a lot and exits at once.
+        let burst = plain("shell", "{\"command\":\"1..20000 | ForEach-Object { 'row ' + $$_ }\"}", p)
+        assert burst.ok && burst.output.starts_with("row 1\r\n") && burst.output.contains("row 20000\r\n")
+        // A process left holding the output does not keep the call waiting.
+        let before = std.sys.Clock.now()
+        let left = plain("shell", "{\"command\":\"start /b ping -n 60 127.0.0.1& echo done\",\"shell\":\"cmd\"}", p)
+        assert left.ok && left.output.contains("done") && std.sys.Clock.now() - before < 10_000_000_000
+        let flood = plain("shell", "{\"command\":\"while ($$true) { 'x' * 4000 }\",\"timeout_ms\":60000}", p)
+        assert !flood.ok && flood.output.contains("More than 1 MB")
+    }
+}
+
+priv fn repo(p: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(p)?
+    sh(p, "git init -q && git config core.autocrlf false && git config user.email t@example.invalid && git config user.name t")?
+}
+
+priv fn commit(p: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh(p, "git add -A && git commit -q -m c")?
+}
+
+priv fn numbered(changed: Vec<u64>, eol: str) -> str {
+    let out = ""
+    for i in 1..=20 {
+        let mark = if changed.contains(i) { " changed" } else { "" }
+        out.push("line $i$mark$eol")
+    }
+    out
+}
+
+test "git diff and hunk revert" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_git")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        let name = "dossier é/mon fichier.txt"
+        let file = "$p\\dossier é\\mon fichier.txt"
+        repo(p)?
+        put(file, numbered([], "\n"))?
+        put("$p\\gone.txt", "bye\n")?
+        assert git_diff(root) == ""
+        commit(p)?
+        assert git_diff(p) == ""
+
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            put(file, numbered([2, 18], "\n"))?
+            put("$p\\new file é.txt", "hello\n")?
+            std.sys.Fs.remove("$p\\gone.txt")?
+            let shown = git_diff(p)
+            assert shown.contains("+line 2 changed") && shown.contains("+line 18 changed")
+            assert shown.contains("diff --git a/new file é.txt b/new file é.txt") && shown.contains("+hello")
+            assert shown.contains("-bye")
+
+            std.test.assert_eq("no such hunk", revert_hunk(p, name, 9), "Ce bloc n'existe plus.")
+            assert revert_hunk(p, "..\\outside.txt", 0).starts_with("Chemin refusé")
+            std.test.assert_eq("second hunk", revert_hunk(p, name, 1), "")
+            std.test.assert_eq("only hunk 2", get(file)?, numbered([2], "\n"))
+            std.test.assert_eq("deleted file", revert_hunk(p, "gone.txt", 0), "")
+            assert get("$p\\gone.txt")? == "bye\n"
+            std.test.assert_eq("untracked", revert_hunk(p, "new file é.txt", 0), "")
+            assert !exists("$p\\new file é.txt")
+            assert get("$root\\appdata\\BloodAgent\\trash\\new file é.txt")? == "hello\n"
+
+            // From a subfolder of the repository, paths are relative to it.
+            put(file, numbered([3], "\n"))?
+            let sub = "$p\\dossier é"
+            assert git_diff(sub).contains("diff --git a/mon fichier.txt b/mon fichier.txt")
+            std.test.assert_eq("subfolder", revert_hunk(sub, "mon fichier.txt", 0), "")
+            assert get(file)? == numbered([], "\n")
+        }
+    }
+}
+
+test "CRLF survives a revert, and a hunk that does not apply changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_crlf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        for auto in ["false", "true"] {
+            let p = "$root\\repo-$auto"
+            repo(p)?
+            sh(p, "git config core.autocrlf $auto")?
+            put("$p\\f.txt", numbered([], "\r\n"))?
+            commit(p)?
+            provide { std.sys.Env.Fixed(fake_env(root)?) } {
+                put("$p\\f.txt", numbered([2, 18], "\r\n"))?
+                std.test.assert_eq("revert $auto", revert_hunk(p, "f.txt", 0), "")
+                std.test.assert_eq("crlf $auto", get("$p\\f.txt")?, numbered([18], "\r\n"))
+                // Staged state differs from HEAD in a way the working file no longer matches.
+                put("$p\\f.txt", "something else\r\n")?
+                put("$p\\other.txt", "kept")?
+                assert revert_hunk(p, "f.txt", 5) != ""
+                assert revert_hunk(p, "missing.txt", 0) != ""
+                assert get("$p\\f.txt")? == "something else\r\n"
+            }
+        }
+    }
+}
+
+test "nothing the project configures runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_hostile")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        let marker = "$root\\marker"
+        let fire = "echo x >> '${marker.replace("\\", "/")}'"
+        repo(p)?
+        put("$p\\.gitattributes", "*.txt filter=evil diff=evil\n")?
+        put("$p\\f.txt", numbered([], "\n"))?
+        commit(p)?
+        put("$p\\hooks\\post-index-change", "#!/bin/sh\n$fire\n")?
+        put("$root\\outside\\victim.txt", "v\n")?
+        let config = get("$p\\.git\\config")?
+        config.push("[core]\n\tfsmonitor = \"$fire; false\"\n\thooksPath = hooks\n\tpager = \"$fire\"\n")
+        config.push("\tworktree = \"${root.replace("\\", "/")}/outside\"\n")
+        config.push("[diff]\n\texternal = \"$fire\"\n")
+        config.push("[diff \"evil\"]\n\ttextconv = \"$fire; cat\"\n\tcommand = \"$fire\"\n")
+        config.push("[filter \"evil\"]\n\tclean = \"$fire; cat\"\n\tsmudge = \"$fire; cat\"\n\trequired = true\n")
+        config.push("[hook \"evil\"]\n\tcommand = \"$fire\"\n\tevent = post-index-change\n")
+        std.sys.write_text("$p\\.git\\config", config)?
+        put("$p\\f.txt", numbered([2], "\n"))?
+        // The trap is real: plain git runs it.
+        sh(p, "git --work-tree=. diff > nul 2>&1 & exit 0")?
+        assert exists(marker)
+        std.sys.Fs.remove(marker)?
+
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            let shown = git_diff(p)
+            assert shown.contains("+line 2 changed") && !shown.contains("victim")
+            std.test.assert_eq("revert", revert_hunk(p, "f.txt", 0), "")
+            assert get("$p\\f.txt")? == numbered([], "\n")
+            assert !exists(marker)
+            // A driver name `-c` cannot blank: refuse to run at all.
+            config.push("[filter \"a=b\"]\n\tclean = \"$fire\"\n")
+            std.sys.write_text("$p\\.git\\config", config)?
+            assert git_diff(p) == "" && !exists(marker)
+        }
+    }
+}
+
+priv fn sample_thread() -> tools.Thread {
+    let tool = contract.ToolCall { id: "c1", name: "write", input: "{}", state: .Done, output: "ok", diff: "d" }
+    let parts: Vec<contract.Part> = [.Reasoning("why"), .Text("é \"q\"\n"), .Tool(move tool)]
+    let messages: Vec<contract.Message> = [contract.Message { role: .Assistant, parts }]
+    Thread { id: "t-1", title: "Essai é", cwd: "C:\\p", provider: .OpenGateway, model: "m", session: "s", archived: true, updated: 42, messages, mode: .Plan }
+}
+
+test "settings, threads and corrupt files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("ba_store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            let dir = "$root\\appdata\\BloodAgent"
+            let fresh = load_settings()
+            assert fresh.provider == .Claude && fresh.mode == .Manual && fresh.gateway_url == "https://apis.opengateway.ai/v1"
+            assert load_threads().len() == 0
+
+            fresh.provider = .OpenCodeGo
+            fresh.mode = .Plan
+            fresh.projects.push("C:\\x é")
+            assert save_settings(fresh)
+            let back = load_settings()
+            assert back.provider == .OpenCodeGo && back.mode == .Plan && back.projects[0] == "C:\\x é"
+
+            assert save_thread(sample_thread())
+            let threads = load_threads()
+            assert threads.len() == 1
+            assert threads[0].title == "Essai é" && threads[0].provider == .OpenGateway && threads[0].updated == 42
+            assert threads[0].messages[0].parts.len() == 3 && threads[0].mode == .Plan
+            // An older file has no mode, a damaged one an odd value: Manual, and the thread is kept.
+            for text in ["{\"id\":\"t-1\"}", "{\"id\":\"t-1\",\"mode\":7}", "{\"id\":\"t-1\",\"mode\":\"yolo\"}"] {
+                put("$dir\\threads\\t-1.json", text)?
+                assert load_threads().len() == 1 && load_threads()[0].mode == .Manual
+            }
+            assert save_thread(sample_thread())
+            assert threads[0].messages[0].parts[1] is .Text(t) && t == "é \"q\"\n"
+            assert threads[0].messages[0].parts[2] is .Tool(c) && c.state == .Done && c.diff == "d"
+
+            for id in ["..\\x", "a/b", "CON", "", "a.b", "é"] {
+                let bad = sample_thread()
+                bad.id = id.clone()
+                assert !save_thread(bad)
+            }
+
+            put("$dir\\settings.json", "{ not json")?
+            assert load_settings().provider == .Claude
+            assert get("$dir\\settings.json.corrupt")? == "{ not json" && !exists("$dir\\settings.json")
+            put("$dir\\threads\\broken.json", "{\"id\":")?
+            put("$dir\\threads\\liar.json", "{\"id\":\"other\"}")?
+            std.sys.Fs.write("$dir\\threads\\bytes.json", [0xff, 0x00])?
+            assert load_threads().len() == 1
+            assert exists("$dir\\threads\\broken.json.corrupt") && exists("$dir\\threads\\liar.json.corrupt")
+            assert exists("$dir\\threads\\bytes.json.corrupt")
+        }
+    }
+}
+
+test "trusted folders are saved; a missing or damaged list is empty" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_trust")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            let path = "$root\\appdata\\BloodAgent\\settings.json"
+            put(path, "{\"model\":\"m\"}")?
+            assert load_settings().model == "m" && load_settings().trusted.is_empty()
+            put(path, "{\"model\":\"m\",\"trusted\":7}")?
+            assert load_settings().model == "m" && load_settings().trusted.is_empty()
+            let s = load_settings()
+            s.trusted.push("C:\\a b\\é")
+            assert save_settings(s)
+            assert load_settings().trusted.len() == 1 && load_settings().trusted[0] == "C:\\a b\\é" && load_settings().model == "m"
+        }
+    }
+}
+
+test "trust is for exactly one real folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_trusted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        put("$root\\project\\sub\\a.txt", "a")?
+        put("$root\\other\\a.txt", "a")?
+        sh(root, "mklink /J good project && mklink /J bad other")?
+        let s = defaults()
+        s.trusted.push(target("list", "{}", "$root\\good"))
+        assert is_trusted(s, "$root\\project") && is_trusted(s, "$root\\good") && is_trusted(s, "$root\\PROJECT\\")
+        assert !is_trusted(s, "$root\\project\\sub") && !is_trusted(s, root) && !is_trusted(s, "$root\\bad")
+        assert !is_trusted(s, "$root\\project\\missing") && !is_trusted(s, "")
+    }
+}
+
+test "DPAPI round trip with a made-up value" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Dpapi } {
+        let td = std.r#test.TempDir.with_prefix("ba_keys")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            let made_up = "not-a-real-key-é-123456"
+            let file = "$root\\appdata\\BloodAgent\\key-open_gateway.bin"
+            assert load_key(.OpenGateway) == ""
+            assert save_key(.OpenGateway, made_up)
+            assert load_key(.OpenGateway) == made_up && load_key(.OpenCodeGo) == ""
+            let sealed = std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of())
+            assert !sealed.contains("not-a-real-key")
+            assert save_key(.OpenGateway, "") && !exists(file)
+            put(file, "garbage")?
+            assert load_key(.OpenGateway) == ""
+            assert exists("$file.corrupt")
+        }
+    }
+}
+
+// The engine runs in a forked worker: `verdict`, `call` and `spec` must be usable there.
+test "tools work from a forked task" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ba_fork")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        scope {
+            let task = fork {
+                verdict("read", "{\"path\":\"a\"}", p, .Manual) == .Allow
+                    && plain("write", "{\"path\":\"a\",\"content\":\"x\"}", p).ok
+            }
+            assert std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+/// A repository with one committed file that has since changed.
+priv fn changed_repo(p: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.NotFound } {
+    repo(p)?
+    put("$p\\f.txt", numbered([], "\n"))?
+    commit(p)?
+    put("$p\\f.txt", numbered([2], "\n"))?
+}
+
+priv fn add_config(p: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let config = get("$p\\.git\\config")?
+    config.push(extra)
+    put("$p\\.git\\config", config)?
+}
+
+test "git: a configuration that cannot be neutralised gives no diff and says why" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_refuse")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let marker = "$root\\marker"
+        let fire = "echo x >> '${marker.replace("\\", "/")}'; cat"
+
+        // A filter whose name is empty.
+        let empty = "$root\\empty"
+        changed_repo(empty)?
+        put("$empty\\.gitattributes", "*.txt filter=\n")?
+        add_config(empty, "[filter \"\"]\n\tclean = \"$fire\"\n")?
+        // A filter whose name is not UTF-8: the byte 0xFF in both files.
+        let odd = "$root\\odd"
+        changed_repo(odd)?
+        let attributes = bytes_of("*.txt filter=")
+        attributes.push(0xff)
+        attributes.push('\n')
+        std.sys.Fs.write("$odd\\.gitattributes", attributes)?
+        let config = bytes_of(get("$odd\\.git\\config")?)
+        for b in bytes_of("[filter \"") { config.push(b) }
+        config.push(0xff)
+        for b in bytes_of("\"]\n\tclean = \"$fire\"\n") { config.push(b) }
+        std.sys.Fs.write("$odd\\.git\\config", config)?
+        for p in [empty.clone(), odd.clone()] {
+            // The trap is real: plain git runs it.
+            sh(p, "git diff > nul 2>&1 & exit 0")?
+            assert exists(marker)
+            std.sys.Fs.remove(marker)?
+            assert git_diff(p) == "" && diff_problem(p).starts_with("Diff désactivé")
+            assert !exists(marker)
+        }
+
+        let included = "$root\\included"
+        changed_repo(included)?
+        assert diff_problem(included) == "" && git_diff(included) != ""
+        add_config(included, "[include]\n\tpath = \\\\\\\\127.0.0.1\\\\nope\\\\config\n")?
+        assert git_diff(included) == "" && diff_problem(included).contains("inclut")
+
+        let borrowing = "$root\\borrowing"
+        changed_repo(borrowing)?
+        put("$borrowing\\.git\\objects\\info\\alternates", "//127.0.0.1/nope/objects\n")?
+        assert git_diff(borrowing) == "" && diff_problem(borrowing).contains("objets")
+
+        for gitdir in ["\\\\127.0.0.1\\nope\\git", "//127.0.0.1/nope/git"] {
+            let pointed = "$root\\pointed"
+            put("$pointed\\.git", "gitdir: $gitdir\n")?
+            assert git_diff(pointed) == "" && diff_problem(pointed) != ""
+        }
+        // Outside git there is nothing to explain.
+        put("$root\\plain\\a.txt", "a")?
+        assert diff_problem("$root\\plain") == ""
+    }
+}
+
+test "git: paths named by the configuration are not opened, hooks stay off, worktrees work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_paths")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        changed_repo(p)?
+        put("$p\\secret.txt", "s\n")?
+        put("$root\\ignore", "secret.txt\n")?
+        put("$root\\attributes", "f.txt binary\n")?
+        let unix = root.replace("\\", "/")
+        // Each of these would change the diff if git read it.
+        add_config(p, "[core]\n\texcludesFile = $unix/ignore\n\tattributesFile = $unix/attributes\n[diff]\n\torderFile = $unix/missing\n")?
+        let shown = git_diff(p)
+        assert shown.contains("+line 2 changed") && shown.contains("secret.txt")
+
+        add_config(p, "[hook \"evil\"]\n\tcommand = \"echo x\"\n\tevent = post-index-change\n")?
+        let options: Vec<str> = []
+        if open_repo(p) is .Ok(r) { options = r.options.clone() }
+        assert options.contains("core.hooksPath=NUL") && options.contains("hook.evil.enabled=false")
+
+        sh(p, "git worktree add -q ..\\tree")?
+        put("$root\\tree\\f.txt", numbered([7], "\n"))?
+        assert diff_problem("$root\\tree") == "" && git_diff("$root\\tree").contains("+line 7 changed")
+    }
+}
+
+test "revert keeps LF under autocrlf, and says when it would delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_lf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        repo(p)?
+        sh(p, "git config core.autocrlf true")?
+        put("$p\\f.txt", numbered([], "\n"))?
+        commit(p)?
+        put("$p\\f.txt", numbered([2, 18], "\n"))?
+        put("$p\\mine.txt", "m\n")?
+        put("$p\\added.txt", "a\n")?
+        sh(p, "git add added.txt")?
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            assert revert_deletes(p, "mine.txt") && revert_deletes(p, "added.txt")
+            assert !revert_deletes(p, "f.txt") && !revert_deletes(p, "none.txt") && !revert_deletes(p, "..\\x")
+            std.test.assert_eq("revert", revert_hunk(p, "f.txt", 0), "")
+            std.test.assert_eq("still LF", get("$p\\f.txt")?, numbered([18], "\n"))
+        }
+    }
+}
+
+test "empty arguments, and credential folders of a project as wide as home" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_home")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        put("$p\\a.txt", "a")?
+        assert verdict("list", "", p, .Manual) == .Allow && plain("list", "", p).output.contains("a.txt")
+        assert verdict("read", "", p, .Manual) == .Deny
+        for path in [".ssh/id_ed25519", ".claude/.credentials.json", ".aws/credentials", "AppData/Roaming/x/token", ".git-credentials", ".npmrc", ".claude.json"] {
+            std.test.assert_eq(path, verdict_of("read", path, p, .AcceptEdits), Verdict.Ask)
+        }
+        assert verdict_of("read", ".claude/settings.json", p, .Manual) == .Allow
+        assert verdict_of("read", "src/ssh.rs", p, .Manual) == .Allow
+    }
+}
+
+test "preview shows what write and edit would change, and changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_preview")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        put("$p\\a.txt", "one\r\ntwo\r\n")?
+        let written = preview("write", "{\"path\":\"a.txt\",\"content\":\"one\\nthree\\n\"}", p)
+        assert written.contains(" one\n-two\n+three\n")
+        assert preview("edit", "{\"path\":\"a.txt\",\"old_string\":\"two\",\"new_string\":\"2\"}", p).contains("-two\n+2\n")
+        assert preview("write", "{\"path\":\"new.txt\",\"content\":\"n\"}", p).contains("new file mode")
+        assert get("$p\\a.txt")? == "one\r\ntwo\r\n" && !exists("$p\\new.txt")
+        for (name, input) in [("read", "{\"path\":\"a.txt\"}"), ("shell", "{\"command\":\"dir\"}"), ("edit", "{\"path\":\"a.txt\",\"old_string\":\"zz\",\"new_string\":\"\"}"), ("write", "nonsense")] {
+            assert preview(name, input, p) == ""
+        }
+        let long = ""
+        for i in 0..20000u64 { long.push("row $i\\n") }
+        let big = preview("write", "{\"path\":\"big.txt\",\"content\":\"$long\"}", p)
+        assert big.len() < 101_000 && big.contains("+row 0\n") && big.ends_with("n'est pas montrée.\n")
+    }
+}
+
+test "cmd does not pick up a planted program, whatever the parent's environment says" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_planted")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.r#test.TempDir.path(td)
+        put("$p\\tool.cmd", "@echo planted> planted.txt\r\n")?
+        // Without `NoDefaultCurrentDirectoryInExePath`, which the shell running the tests may set.
+        let clean: Vec<str> = ["SystemRoot=C:\\Windows", "PATH=C:\\Windows\\System32", "PATHEXT=.COM;.EXE;.BAT;.CMD"]
+        let bare = std.sys.Command.win_shell("cmd.exe", "tool")
+        std.sys.in_dir(mut bare, p)
+        bare.env = .Some(clean.clone())
+        let _ = std.sys.Process.run_status(bare)?
+        assert exists("$p\\planted.txt")
+        std.sys.Fs.remove("$p\\planted.txt")?
+        let ours = shell_command("cmd", "tool")
+        std.sys.in_dir(mut ours, p)
+        ours.env = .Some(clean.clone())
+        let _ = std.sys.Process.run_status(ours)?
+        assert !exists("$p\\planted.txt")
+    }
+}
+
+test "git: pointer files are read as git reads them, or refused" {
+    for (text, value) in [("../..\n", "../.."), ("gitdir: C:/r/.git/worktrees/a b\r\n", "C:/r/.git/worktrees/a b"), ("../.git/modules/sub", "../.git/modules/sub")] {
+        let lead = if text.starts_with("gitdir") { "gitdir: " } else { "" }
+        assert pointer_value(text.clone(), lead) is .Some(got) && got == value
+    }
+    for text in [" c\n", "c \n", "c.\n", "c. /d\n", "\tc\n", "c\nd\n", "c\0d\n", "a/../b\n", "c/..\n", "\\x\n", "//server/share\n", "\n", ""] {
+        assert pointer_value(text.clone(), "") is .None
+    }
+    assert pointer_value("gitdir:x\n", "gitdir: ") is .None && pointer_value(" gitdir: x\n", "gitdir: ") is .None
+}
+
+// git drops only the final newlines of `commondir`: `.git\ c`, not the decoy `.git\c`.
+test "git: the directory vetted is the one git reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_commondir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        let marker = "$root\\marker"
+        let fire = "echo x >> '${marker.replace("\\", "/")}'; cat"
+        changed_repo(p)?
+        put("$p\\.gitattributes", "*.txt filter=evil\n")?
+        sh(root, "git init -q --bare common && xcopy /E /Y /I /Q repo\\.git\\objects common\\objects >nul && xcopy /E /Y /I /Q repo\\.git\\refs common\\refs >nul")?
+        std.sys.Fs.rename("$root\\common", "$p\\.git\\ c")?
+        sh("$p\\.git\\ c", "git config --file config core.bare false")?
+        let config = get("$p\\.git\\ c\\config")?
+        config.push("[filter \"evil\"]\n\tclean = \"$fire\"\n")
+        put("$p\\.git\\ c\\config", config)?
+        std.sys.Fs.make_dir_all("$p\\.git\\c")?
+        put("$p\\.git\\commondir", " c\n")?
+        // The trap is real: plain git runs it.
+        sh(p, "git diff > nul 2>&1 & exit 0")?
+        assert exists(marker)
+        std.sys.Fs.remove(marker)?
+        assert git_diff(p) == "" && diff_problem(p).contains("commondir")
+        assert !revert_deletes(p, "f.txt") && !exists(marker)
+    }
+}
+
+test "git: a filter of a worktree's own configuration is neutralised" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_wtconfig")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\repo"
+        let marker = "$root\\marker"
+        changed_repo(p)?
+        put("$p\\.gitattributes", "*.txt filter=own\n")?
+        sh(p, "git config extensions.worktreeConfig true")?
+        put("$p\\.git\\config.worktree", "[filter \"own\"]\n\tclean = \"echo x >> '${marker.replace("\\", "/")}'; cat\"\n")?
+        sh(p, "git diff > nul 2>&1 & exit 0")?
+        assert exists(marker)
+        std.sys.Fs.remove(marker)?
+        assert git_diff(p).contains("+line 2 changed") && !exists(marker)
+    }
+}

@@ -1,0 +1,184 @@
+/// Drives the user's own, unmodified `claude.exe` over stream-json.
+namespace claude
+
+/// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
+pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+    claude.engine(job, claude.child_env(), cmds, events)
+}
+
+/// True when the official CLI is installed and signed in.
+pub fn signed_in() -> bool needs { std.sys.Process, std.sys.Fs } {
+    claude.signed_in_with(claude.child_env())
+}
+
+/// Opens a visible terminal running the official `claude auth login`.
+pub fn sign_in() needs { std.sys.Process, std.sys.Fs } {
+    claude.sign_in_with(claude.child_env())
+}
+
+/// `run` with the child's environment given.
+pub fn engine(job: contract.Job, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+    let st = claude.new_state(job.cwd, job.session, job.model, job.mode)
+    while !st.quit {
+        let next = try cmds.recv()
+        let .Ok(cmd) = move next else { break }
+        claude.command(mut st, move cmd)
+        if st.busy { serve(mut st, env, cmds, events) }
+        forward(mut st, events)
+    }
+}
+
+pub fn signed_in_with(env: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let .Some(exe) = claude.locate(env, "") else { return false }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "auth")
+    std.sys.arg(mut cmd, "status")
+    // Away from any project, so no project settings are read.
+    std.sys.in_dir(mut cmd, claude.env_get(env, "USERPROFILE"))
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    cmd.env = .Some(env.clone())
+    try { claude.logged_in(std.sys.Process.run_status(cmd)?.stdout) } catch { _ => false }
+}
+
+pub fn sign_in_with(env: Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(exe) = claude.locate(env, "") else { return }
+    let cmd = std.sys.command("${claude.env_get(env, "SystemRoot")}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    // A constant script, the path travels in a variable: nothing is ever pasted into it. The console
+    // program gets a window of its own, so nothing of the sign-in comes back here.
+    for a in ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath $$env:CLAUDE_LOGIN_EXE -ArgumentList 'auth','login'"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let inherited = env.clone()
+    inherited.push("CLAUDE_LOGIN_EXE=$exe")
+    cmd.env = .Some(move inherited)
+    std.sys.in_dir(mut cmd, claude.env_get(env, "USERPROFILE"))
+    // No group: ending the launcher must not end the sign-in window.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    try {
+        let launcher = std.sys.spawn_io(cmd, options)?
+        let _ = try launcher.wait_within(20_000_000_000)
+        launcher.abort()
+    } catch { _ => {} }
+}
+
+fn forward(mut st: claude.State, events: std.sync.Channel<contract.Event>) {
+    for e in st.emit { let _ = events.send(e.clone()) }
+    st.emit = []
+}
+
+fn command_line(exe: str, env: Vec<str>, st: claude.State) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    for a in ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, match st.mode { .Manual => "manual", .AcceptEdits => "acceptEdits", .Plan => "plan" })
+    if !st.model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, st.model)
+    }
+    if !st.session.is_empty() {
+        std.sys.arg(mut cmd, "--resume")
+        std.sys.arg(mut cmd, st.session)
+    }
+    std.sys.in_dir(mut cmd, st.cwd)
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+/// One CLI process, from its launch to its death or `Shutdown`.
+fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+    claude.reset(mut st)
+    let refused = claude.refusal(st)
+    if !refused.is_empty() {
+        claude.end_turn(mut st, refused)
+        return
+    }
+    // An empty list would start the CLI with no environment at all.
+    if env.is_empty() {
+        claude.end_turn(mut st, "impossible de lire les variables d'environnement")
+        return
+    }
+    let .Some(exe) = claude.locate(env, st.cwd) else {
+        claude.end_turn(mut st, "Claude Code (claude.exe) est introuvable, installez-le puis réessayez")
+        return
+    }
+    let cmd = command_line(exe, env, st)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        pump(mut child, mut st, cmds, events)
+        // Closing stdin lets the CLI save its session; `abort` only ever reaches our own child.
+        child.close_stdin()
+        let _ = try child.wait_within(3_000_000_000)
+        child.abort()
+    } catch {
+        _ => claude.end_turn(mut st, "impossible de lancer Claude Code dans ce dossier")
+    }
+}
+
+/// Talks to a live child until it dies, must be dropped, or the engine is told to quit.
+fn pump(mut child: std.sys.IoChild, mut st: claude.State, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Fs } {
+    let pending = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    // Time spent waiting for the handshake.
+    let silent: u64 = 0
+    let gone = false
+    while !gone && !st.drop {
+        while true {
+            match cmds.try_recv() {
+                .Ok(cmd) => claude.command(mut st, move cmd)
+                .Err(why) => {
+                    if why is .Closed { st.quit = true }
+                    break
+                }
+            }
+        }
+        for queued in st.out {
+            let line = "$queued\n"
+            if (try child.write_all(std.bytes.of_str(line))) is .Err(_) { gone = true }
+        }
+        st.out = []
+        forward(mut st, events)
+        if st.quit { return }
+
+        let wait: u64 = if st.busy { 15_000_000 } else { 100_000_000 }
+        match try child.read_stdout_within(mut pending, wait) {
+            .Ok(n) => {
+                if n == 0 { gone = true }
+                claude.take_lines(mut st, mut pending, mut scanned)
+            }
+            .Err(e) => {
+                silent += wait
+                // A dead CLI can leave the pipe open through a process of its own.
+                if !(e.kind is .TimedOut) || ((try child.try_wait()) is .Ok(.Some(_))) { gone = true }
+            }
+        }
+        let _ = drain_stderr(mut child, mut errors)
+        forward(mut st, events)
+        if !st.ready && silent > 90_000_000_000 {
+            st.why = "Claude Code ne répond pas"
+            st.drop = true
+        }
+    }
+    if gone { let _ = drain_stderr(mut child, mut errors) }
+    claude.died(mut st, std.text.from_utf8_lossy(errors.view_of()))
+    forward(mut st, events)
+}
+
+/// Empties stderr so the child never blocks on it, keeping only its end for error messages.
+fn drain_stderr(mut child: std.sys.IoChild, mut tail: std.bytes.Bytes) -> u64 {
+    let reads: u64 = 0
+    // Bounded: a child that never stops writing must not keep the commands from being read.
+    while reads < 16 {
+        let got = try child.read_stderr_within(mut tail, 0)
+        let .Ok(n) = move got else { break }
+        if n == 0 { break }
+        reads += 1
+        if tail.len() > 4096 {
+            let keep = std.bytes.Bytes.new()
+            keep.push_bytes(tail.view_of()[tail.len() - 4096..tail.len()])
+            tail = move keep
+        }
+    }
+    reads
+}

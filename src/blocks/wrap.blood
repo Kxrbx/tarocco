@@ -1,0 +1,74 @@
+/// Line breaking for styled text. Pure: the caller measures the tokens.
+namespace blocks
+
+@derive(Copy)
+pub struct Tok {
+    run: u64
+    a: u64
+    b: u64
+    w: f32 = 0.0
+    space: bool = false
+    newline: bool = false
+}
+
+/// Words, space sequences and hard breaks, partitioning each run's bytes.
+pub fn tokens(runs: Vec<blocks.Run>) -> Vec<blocks.Tok> {
+    let out: Vec<blocks.Tok> = []
+    for r in 0..runs.len() {
+        let n = runs[r].text.len()
+        let at: u64 = 0
+        while at < n {
+            let c = runs[r].text.byte(at)
+            if c == '\n' {
+                out.push(blocks.Tok { run: r, a: at, b: at + 1, newline: true })
+                at += 1
+                continue
+            }
+            let space = c == ' ' || c == '\t'
+            let end = at + 1
+            while end < n {
+                let d = runs[r].text.byte(end)
+                if d == '\n' || (d == ' ' || d == '\t') != space { break }
+                end += 1
+            }
+            out.push(blocks.Tok { run: r, a: at, b: end, space })
+            at = end
+        }
+    }
+    out
+}
+
+/// Token ranges `[first, end)`, one per line. Words that touch (`x` followed by `,`) move
+/// together unless they are wider than a whole line.
+pub fn wrap(toks: Vec<blocks.Tok>, max_w: f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..toks.len() {
+        if toks[i].newline {
+            lines.push((first, i))
+            first = i + 1
+            used = 0.0
+            continue
+        }
+        if !toks[i].space {
+            let need = toks[i].w
+            if i == 0 || toks[i - 1].space || toks[i - 1].newline {
+                let j = i + 1
+                while j < toks.len() && !toks[j].space && !toks[j].newline {
+                    need += toks[j].w
+                    j += 1
+                }
+                if need > max_w { need = toks[i].w }
+            }
+            if used > 0.0 && used + need > max_w {
+                lines.push((first, i))
+                first = i
+                used = 0.0
+            }
+        }
+        used += toks[i].w
+    }
+    if first < toks.len() || lines.len() == 0 { lines.push((first, toks.len())) }
+    lines
+}

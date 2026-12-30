@@ -4,7 +4,7 @@ A native Windows desktop app for coding agents, written in [Blood](https://blood
 
 ![Main window, light theme, sample data](docs/screens/app-light.png)
 
-> **Status: early development.** The source code is not here yet. The first version runs, a review found security defects in it, and the code will be published once they are fixed and checked again. Blood itself is pre-alpha.
+> **Status: early development.** Expect rough edges and only open projects you trust. Blood itself is pre-alpha.
 
 ## What it does
 
@@ -26,6 +26,24 @@ The interface is in French for now.
 | OpenGateway (opengateway.ai) | Your own API key, editable address |
 
 Keys are encrypted for your Windows account.
+
+## Build
+
+You need Windows 11 and:
+
+- [Blood](https://blood-lang.org) 0.0.26
+- [Git](https://git-scm.com) (Tarocco also uses it to show changes)
+- LLVM Clang 16 or later
+- Visual Studio C++ Build Tools with a Windows SDK
+
+```powershell
+cd src
+blood check
+blood test
+blood build app.main -o Tarocco.exe
+```
+
+`Tarocco.exe --demo` opens the window with sample data. How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
 See [ROADMAP.md](ROADMAP.md) for what comes next.
 

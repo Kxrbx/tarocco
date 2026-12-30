@@ -1,0 +1,370 @@
+namespace claude
+
+test "a session id or model never reads as an option" {
+    assert claude.valid_session("11111111-2222-3333-4444-555555555555")
+    assert !claude.valid_session("")
+    assert !claude.valid_session("--dangerously-skip-permissions-xxx")
+    assert !claude.valid_session("11111111-2222-3333-4444-55555555555g")
+    assert claude.valid_model("")
+    assert claude.valid_model("claude-opus-5-6[1m]")
+    assert claude.valid_model("us.anthropic.claude-sonnet-5-6-v1:0")
+    assert !claude.valid_model("--bare")
+    assert !claude.valid_model("opus --bare")
+    assert !claude.valid_model("a\"b")
+}
+
+test "claude.exe is never taken from the project or the current directory" {
+    let home = "C:\\Users\\me"
+    assert claude.allowed_dir("C:\\Users\\me\\.local\\bin", "C:\\work\\app", "C:\\other", home)
+    assert !claude.allowed_dir("C:\\work\\app", "C:\\work\\app", "C:\\other", home)
+    assert !claude.allowed_dir("C:\\Work\\App\\node_modules\\.bin", "c:\\work\\app\\", "C:\\other", home)
+    assert !claude.allowed_dir("C:\\Other\\", "C:\\work\\app", "c:\\other", home)
+    assert claude.allowed_dir("C:\\work\\app-tools", "C:\\work\\app", "C:\\other", home)
+    // The home folder opened as a project must not hide the user's own install.
+    assert claude.allowed_dir("C:\\Users\\me\\.local\\bin", home, "C:\\other", home)
+}
+
+fn run_rule(command: str) -> str needs { std.sys.Fs } {
+    claude.remembered("Bash", "{\"command\":${std.json.encode(command.clone())}}", "")
+}
+
+test "always is never wider than the command or file asked about" {
+    provide { std.sys.Host } {
+        assert run_rule("python x.py").contains("\"ruleContent\":\"python x.py\"")
+        for wide in ["*", "python:*", "rm *.log", "a\nb", "  ", ""] { assert run_rule(wide) == "" }
+        assert claude.remembered("Write", "{}", "C:\\p\\a.txt").contains("\"toolName\":\"Edit\",\"ruleContent\":\"//c/p/a.txt\"")
+        assert claude.remembered("Read", "{}", "C:\\p\\[id].tsx") == ""
+        // A folder rule would cover everything in it.
+        assert claude.remembered("Edit", "{}", std.sys.Env.var("SystemRoot") ?? "C:\\Windows") == ""
+        assert claude.remembered("WebFetch", "{\"url\":\"https://x\"}", "") == ""
+    }
+}
+
+test "only loggedIn is read from auth status" {
+    assert claude.logged_in("{\"loggedIn\": true, \"email\": \"x\"}")
+    assert !claude.logged_in("{\"loggedIn\": false}")
+    assert !claude.logged_in("Error")
+}
+
+fn shown(e: contract.Event) -> str {
+    match e {
+        .Session(id) => "session:$id"
+        .Text(t) => "text:$t"
+        .Reasoning(t) => "think:$t"
+        .ToolStart(call) => "start:${call.id}:${call.name}:${call.input}"
+        .ToolEnd { id, ok, output, diff } => "end:$id:$ok:$output:$diff"
+        .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+            let touch = if target.is_empty() && !outside && diff.is_empty() { "" } else { "|$outside|$target|$diff" }
+            "ask:$request:$tool_id:$tool:$reason:$input$touch"
+        }
+        .AskCancelled(r) => "cancelled:$r"
+        .Usage { input, output, cost_usd } => "usage:$input:$output:${(cost_usd * 10.0 + 0.5).to_u64()}"
+        .ModeChanged(mode) => "mode:${match mode { .Manual => "manual", .AcceptEdits => "edits", .Plan => "plan" }}"
+        .SignedOut(_) => "signedout"
+        .TurnEnd { error } => "turn:$error"
+    }
+}
+
+/// Reads events up to the first one starting with `stop`, one per line.
+fn until(events: std.sync.Channel<contract.Event>, stop: str) -> str {
+    let all = ""
+    while true {
+        let got = events.recv_timeout(20_000_000_000)
+        let .Ok(e) = move got else {
+            all.push("<timeout>")
+            break
+        }
+        let line = shown(e)
+        all.push("$line\n")
+        if line.starts_with(stop) { break }
+    }
+    all
+}
+
+fn has(log: str, part: str) -> bool needs { std.sys.Stdio } {
+    if log.contains(part) { return true }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("missing [$part] in:\n${clip(log, 3000)}\n"))? }
+    false
+}
+
+/// The text of one request in the log, up to the next one.
+fn asked(log: str, id: str) -> str {
+    for part in log.split("ask:") {
+        if part.starts_with("$id:") { return part.clone() }
+    }
+    ""
+}
+
+fn turn(cmds: std.sync.Channel<contract.Command>, text: str) {
+    let _ = cmds.send(.Send(text.clone()))
+}
+
+/// Plays every scenario against the engine, over the same channels the window uses.
+fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    let ok = true
+
+    turn(cmds, "hello")
+    let log = until(events, "turn:")
+    ok = ok && has(log, "session:11111111-2222-3333-4444-555555555555\ntext:Bon\ntext:jour é\nthink:hmm\ntext: !\nusage:15:7:5\nturn:\n")
+
+    // Same process: the cost is this turn's share.
+    turn(cmds, "args")
+    log = until(events, "turn:")
+    ok = ok && has(log, "-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --permission-mode manual --model haiku |cc=-|")
+    ok = ok && !log.contains("bypass") && !log.contains("--bare") && !log.contains("--resume")
+
+    turn(cmds, "tool")
+    log = until(events, "ask:")
+    ok = ok && has(log, "start:t1:Edit:{\"file_path\":\"a.txt\",\"old_string\":\"un\",\"new_string\":\"deux\"}\nask:p1:t1:Edit:écriture:{\"file_path\"")
+    // The diff is the change against the file on disk, with its real line numbers.
+    ok = ok && has(log, "|false|") && has(log, "\\projet é\\a.txt|") && has(log, "@@ -1,5 +1,5 @@\n zéro\n-un\n+deux\n l0\n")
+    let _ = cmds.send(.Answer { request: "p1", allow: true, always: true })
+    log = until(events, "turn:")
+    // "Always" is this very file, not the suggested switch to acceptEdits.
+    ok = ok && has(log, "\"rules\":[{\"toolName\":\"Edit\",\"ruleContent\":\"//") && has(log, "/projet é/a.txt\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
+    ok = ok && !log.contains("setMode") && !log.contains("mode:")
+    ok = ok && has(log, "end:t1:true:fait:--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-un\n+deux\n")
+
+    turn(cmds, "tool")
+    log = until(events, "ask:")
+    let _ = cmds.send(.Answer { request: "p1", allow: false, always: true })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"behavior\":\"deny\",\"message\":") && has(log, "end:t1:false:refusé:\n") && !log.contains("updatedPermissions")
+
+    turn(cmds, "patch")
+    log = until(events, "turn:")
+    ok = ok && has(log, "end:t2:true:écrit:--- a/a.txt\n+++ b/a.txt\n@@ -3,1 +3,1 @@\n-w\n+x\n")
+
+    turn(cmds, "cancel")
+    log = until(events, "turn:")
+    ok = ok && has(log, "ask:p2:t3:Bash::{\"command\":\"dir\"}\ncancelled:p2\n")
+
+    // An answer to a request no longer pending sends nothing to the CLI.
+    let _ = cmds.send(.Answer { request: "p2", allow: true, always: true })
+    turn(cmds, "rien")
+    log = until(events, "turn:")
+    ok = ok && !log.contains("behavior")
+
+    turn(cmds, "question")
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"behavior\":\"deny\"") && !log.contains("ask:")
+
+    turn(cmds, "rules")
+    log = until(events, "ask:")
+    let _ = cmds.send(.Answer { request: "p4", allow: true, always: true })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"updatedPermissions\":[{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"npm test\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
+
+    turn(cmds, "touch")
+    log = until(events, "ask:p6")
+    let _ = cmds.send(.Answer { request: "p6", allow: true, always: true })
+    ok = ok && has(asked(log, "q1"), "|false|") && has(asked(log, "q1"), "\\projet é\\a.txt|")
+    // Through a link that leaves the project.
+    ok = ok && has(asked(log, "q2"), "|true|") && has(asked(log, "q2"), "\\maison\\secret.txt|")
+    ok = ok && has(asked(log, "q3"), "|true|") && has(asked(log, "q3"), "\\.env|") && has(asked(log, "q3"), "+A=1")
+    ok = ok && has(asked(log, "q4"), "|true|") && has(asked(log, "q5"), "|true||")
+    let multi = asked(log, "q6")
+    ok = ok && has(multi, "|false|") && has(multi, "-un\n+UN\n") && has(multi, "-fin\n+FIN\n") && !multi.contains("l20")
+    ok = ok && asked(log, "q7").split("\n-x\n+z\n").len() == 3 && !asked(log, "q8").contains("@@")
+    let secret = asked(log, "q9")
+    ok = ok && has(secret, "|true|") && has(secret, ".credentials.json|\n") && !log.contains("SECRET")
+    ok = ok && has(asked(log, "q10"), "|true||") && has(asked(log, "q11"), "|false|")
+    ok = ok && has(asked(log, "q12"), "new file") && has(asked(log, "q12"), "+neuf")
+    ok = ok && has(asked(log, "p6"), "p6:t-p6:Read:une deux:")
+    log = until(events, "turn:")
+    // Outside the project: asked every time, nothing is remembered.
+    ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("updatedPermissions")
+
+    // The CLI changing mode by itself moves the picker.
+    turn(cmds, "enterplan")
+    log = until(events, "turn:")
+    ok = ok && has(log, "mode:plan\n")
+    // In Plan, a write or a command that still arrives is denied without a card.
+    turn(cmds, "planned")
+    log = until(events, "ask:w3")
+    ok = ok && !log.contains("ask:w1") && !log.contains("ask:w2")
+    let _ = cmds.send(.Answer { request: "w3", allow: true, always: false })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"request_id\":\"w1\",\"response\":{\"behavior\":\"deny\"") && has(log, "\"request_id\":\"w2\",\"response\":{\"behavior\":\"deny\"")
+    turn(cmds, "exitplan")
+    log = until(events, "ask:")
+    let _ = cmds.send(.Answer { request: "p5", allow: true, always: false })
+    log = until(events, "turn:")
+    ok = ok && has(log, "mode:manual\n")
+    log = until(events, "text:")
+    ok = ok && has(log, "\"mode\":\"default\"")
+    // The CLI turning to Plan by itself takes its own pending card back.
+    turn(cmds, "turned")
+    log = until(events, "turn:")
+    ok = ok && has(log, "mode:plan\ncancelled:w4\n")
+    turn(cmds, "status")
+    log = until(events, "turn:")
+    ok = ok && has(log, "mode:edits\n")
+    turn(cmds, "auto")
+    log = until(events, "text:")
+    ok = ok && has(log, "\"mode\":\"acceptEdits\"") && !log.contains("mode:")
+
+    turn(cmds, "odd")
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"subtype\":\"error\",\"request_id\":\"x1\"")
+
+    turn(cmds, "split")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:coupé\n")
+
+    turn(cmds, "huge")
+    log = until(events, "turn:")
+    ok = ok && log.len() > 3200000 && has(log, "abcdef\nusage:")
+
+    turn(cmds, "noisy")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:calme\n")
+
+    turn(cmds, "wait")
+    log = until(events, "text:attends")
+    let _ = cmds.send(.Interrupt)
+    log = until(events, "turn:")
+    ok = ok && has(log, "turn:\n")
+
+    let _ = cmds.send(.SetModel("opus"))
+    log = until(events, "text:")
+    ok = ok && has(log, "\"subtype\":\"set_model\",\"model\":\"opus\"")
+    let _ = cmds.send(.SetMode(.AcceptEdits))
+    log = until(events, "text:")
+    ok = ok && has(log, "\"mode\":\"acceptEdits\"")
+
+    turn(cmds, "crash")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:avant\nturn:Claude Code s'est arrêté de façon inattendue (boom)\n")
+
+    // The next message starts it again and resumes, with the current settings.
+    turn(cmds, "args")
+    log = until(events, "turn:")
+    ok = ok && has(log, "--permission-mode acceptEdits --model opus --resume 11111111-2222-3333-4444-555555555555")
+    // Resumed: the first total also holds the earlier spend, the next one is measured from it.
+    ok = ok && has(log, "usage:15:7:0\n")
+    turn(cmds, "hello")
+    log = until(events, "turn:")
+    ok = ok && has(log, "usage:15:7:4\n")
+
+    // Switching to Plan takes back the cards Plan refuses, and leaves the read.
+    turn(cmds, "planned")
+    log = until(events, "ask:w3")
+    let _ = cmds.send(.SetMode(.Plan))
+    log = until(events, "turn:")
+    let first = log.split("text:")[0].clone()
+    ok = ok && has(first, "cancelled:w1\n") && has(first, "cancelled:w2\n") && !first.contains("cancelled:w3")
+    ok = ok && has(log, "\"request_id\":\"w1\",\"response\":{\"behavior\":\"deny\"") && has(log, "\"request_id\":\"w2\",\"response\":{\"behavior\":\"deny\"")
+    // The fake refuses Plan: that drops the process, and the next one is launched in that mode.
+    turn(cmds, "args")
+    log = until(events, "turn:")
+    ok = ok && has(log, "--permission-mode plan")
+
+    turn(cmds, "lost")
+    log = until(events, "turn:")
+    ok = ok && has(log, "turn:la session précédente est introuvable")
+    turn(cmds, "args")
+    log = until(events, "turn:")
+    ok = ok && !log.contains("--resume")
+
+    turn(cmds, "signedout")
+    log = until(events, "turn:")
+    ok = ok && has(log, "signedout\nturn:Claude Code n'est pas connecté\n") && !log.contains("text:")
+
+    let _ = cmds.send(.Shutdown)
+    ok
+}
+
+/// One drain must end even when the child never stops writing, or no command is read meanwhile.
+fn flood_test(exe: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.command(exe), std.sys.SpawnOptions.piped())?
+    let sent = try child.write_all(std.bytes.of_str("{\"type\":\"user\",\"message\":{\"content\":\"flood\"}}\n"))
+    let tail = std.bytes.Bytes.new()
+    let most: u64 = 0
+    for _ in 0..50 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let reads = claude.drain_stderr(mut child, mut tail)
+        if reads > most { most = reads }
+    }
+    child.abort()
+    assert sent is .Ok(_) && most > 0 && most <= 16
+}
+
+/// Files the permission requests are about. `lien` is a junction that leaves the project.
+fn files(project: str, home: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let text = "zéro\r\nun\r\n"
+    for i in 0..40 { text.push("l$i\r\n") }
+    text.push("fin\r\n")
+    std.sys.write_text("$project\\a.txt", text)?
+    std.sys.write_text("$project\\rep.txt", "x\nb\nc\nd\ne\nf\ng\nh\ni\nj\nx\n")?
+    std.sys.write_text("$home\\secret.txt", "s")?
+    std.sys.Fs.make_dir_all("$home\\.claude")?
+    std.sys.write_text("$home\\.claude\\.credentials.json", "SECRET")?
+    let link = std.sys.command("cmd.exe")
+    for a in ["/d", "/c", "mklink", "/J", "$project\\lien", home.clone()] { std.sys.arg(mut link, a) }
+    let _ = std.sys.Process.run(link)?
+}
+
+/// Only the fake is reachable from here: nothing may ever reach the real CLI.
+fn fake_env(bin: str, home: str) -> Vec<str> needs { std.sys.Env } {
+    let keep = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    ["PATH=$bin", "USERPROFILE=$home", "SystemRoot=$keep"]
+}
+
+fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero } {
+    let bin = "$dir\\zone\\bin"
+    let project = "$dir\\projet é"
+    let home = "$dir\\maison"
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(project)?
+    files(project, home)?
+    // The fake is a package of its own: only a root program may reach the machine.
+    let build = std.sys.command("blood.exe")
+    for a in ["build", "fake.main", "-o", "$bin\\claude.exe"] { std.sys.arg(mut build, a) }
+    // `blood test` may be run from the workspace or from any package folder.
+    let source = "claude/fake"
+    for up in ["../", "../../"] {
+        if !std.sys.Fs.exists("$source/main.blood")? { source = "${up}claude/fake" }
+    }
+    std.sys.in_dir(mut build, source)
+    let _ = std.sys.Process.run(build)?
+
+    let env = fake_env(bin, home)
+    assert claude.signed_in_with(env)
+    let out = env.clone()
+    out.push("FAKE_SIGNED_OUT=1")
+    assert !claude.signed_in_with(out)
+    assert claude.locate(env, project) is .Some(found) && found.ends_with("\\zone\\bin\\claude.exe")
+    // A copy inside the project is refused.
+    assert claude.locate(env, "$dir\\zone") is .None
+    flood_test("$bin\\claude.exe")?
+
+    let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move cmds)
+    let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move events)
+    let job = contract.Job { provider: .Claude, model: "haiku", mode: .Manual, cwd: project, session: "", base_url: "", key: "", history: [] }
+    let ok = false
+    scope {
+        let worker = fork { claude.engine(job, env, cmds, events) }
+        ok = script(cmds, events)
+        std.sync.Channel.close(cmds)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+    assert ok
+}
+
+test "the engine against a fake claude.exe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("claude", |dir| { engine_test(dir)? })?
+    }
+}
+
+test "the environment is read in full, without CLAUDECODE" {
+    provide { std.sys.Host } {
+        let env = claude.child_env()
+        assert claude.env_get(env, "path") == (std.sys.Env.var("PATH") ?? "?")
+        assert claude.env_lines("A=1\r\nCLAUDECODE=1\r\nB=x\r\ny\r\n") == ["A=1", "B=x\ny"]
+    }
+}

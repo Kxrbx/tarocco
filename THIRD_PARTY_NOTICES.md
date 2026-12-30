@@ -24,3 +24,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+The program contains code from [Blood](https://blood-lang.org)'s standard library and packages (MIT License, Copyright (c) 2026 Anomaly), which itself includes third-party work such as the Unicode tables. Blood's own licence and notices are copied unchanged in [licenses/blood/](licenses/blood/).
+
+The logo lettering is drawn from [Cascadia Code](https://github.com/microsoft/cascadia-code) (SIL Open Font License 1.1). The font itself is not included.

@@ -1,0 +1,233 @@
+/// A scripted stand-in for `claude.exe`, built and run by the tests only. The user's message
+/// names the scenario.
+namespace fake
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let line = "$text\n"
+    try { std.sys.Stdio.write_out(std.bytes.of_str(line))? } catch { _ => {} }
+}
+
+fn quoted(text: str) -> str { std.json.encode(text.clone()) }
+
+fn assistant(id: str, block: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"$id\",\"content\":[$block]}}")
+}
+
+fn text(id: str, value: str) needs { std.sys.Stdio } {
+    assistant(id, "{\"type\":\"text\",\"text\":${quoted(value)}}")
+}
+
+fn delta(kind: str, field: str, value: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"$kind\",\"$field\":${quoted(value)}}}}")
+}
+
+fn start(id: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"$id\"}}}")
+}
+
+fn done(total: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"session_id\":\"11111111-2222-3333-4444-555555555555\",\"total_cost_usd\":$total,\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":7}}")
+}
+
+fn failed(subtype: str, message: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"result\",\"subtype\":\"$subtype\",\"is_error\":true,\"result\":${quoted(message)}}")
+}
+
+fn use_tool(id: str, name: str, input: str) needs { std.sys.Stdio } {
+    assistant("m-$id", "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}")
+}
+
+fn ask(request: str, tool_id: str, name: str, input: str, extra: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"control_request\",\"request_id\":\"$request\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$name\",\"tool_use_id\":\"$tool_id\",\"input\":$input$extra}}")
+}
+
+fn tool_result(id: str, is_error: str, content: str, extra: str) needs { std.sys.Stdio } {
+    say("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":$is_error,\"content\":$content}]}$extra}")
+}
+
+fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let edit = "{\"file_path\":\"a.txt\",\"old_string\":\"un\",\"new_string\":\"deux\"}"
+    if name == "args" {
+        text("m0", "${std.text.join(args, " ")} |cc=${std.sys.Env.var("CLAUDECODE") ?? "-"}|cwd=${std.sys.Fs.resolve(".") ?? "?"}")
+        done("0.1")
+    } else if name == "hello" {
+        start("m1")
+        delta("text_delta", "text", "Bon")
+        delta("text_delta", "text", "jour é")
+        delta("thinking_delta", "thinking", "hmm")
+        say("{\"type\":\"stream_event\",\"parent_tool_use_id\":\"sub\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"SUBAGENT\"}}}")
+        text("m1", "Bonjour é")
+        text("m2", " !")
+        done("0.5")
+    } else if name == "tool" {
+        use_tool("t1", "Edit", edit)
+        ask("p1", "t1", "Edit", edit, ",\"permission_suggestions\":[{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}],\"decision_reason\":\"écriture\"")
+    } else if name == "rules" {
+        let rule = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"npm test:*\"}],\"behavior\":\"allow\",\"destination\":\"localSettings\"}"
+        let mode = "{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}"
+        let other = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Read\"}],\"behavior\":\"allow\",\"destination\":\"session\"}"
+        let folder = "{\"type\":\"addDirectories\",\"directories\":[\"C:/\"],\"destination\":\"session\"}"
+        // The whole tool, under three spellings: none of these may be sent back.
+        let all = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\"}],\"behavior\":\"allow\",\"destination\":\"userSettings\"}"
+        let star = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"*\"}],\"behavior\":\"allow\",\"destination\":\"session\"}"
+        let colon = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\":*\"}],\"behavior\":\"allow\",\"destination\":\"projectSettings\"}"
+        ask("p4", "t5", "Bash", "{\"command\":\"npm test\"}", ",\"permission_suggestions\":[$mode,$rule,$other,$folder,$all,$star,$colon]")
+    } else if name == "enterplan" {
+        use_tool("t6", "EnterPlanMode", "{}")
+        tool_result("t6", "false", "\"plan\"", "")
+        done("0.6")
+    } else if name == "exitplan" {
+        use_tool("t7", "ExitPlanMode", "{\"plan\":\"x\"}")
+        ask("p5", "t7", "ExitPlanMode", "{\"plan\":\"x\"}", "")
+    } else if name == "status" || name == "auto" {
+        let mode = if name == "status" { "acceptEdits" } else { "auto" }
+        say("{\"type\":\"system\",\"subtype\":\"status\",\"status\":null,\"permissionMode\":\"$mode\"}")
+        done("0.6")
+    } else if name == "patch" {
+        use_tool("t2", "Write", "{\"file_path\":\"a.txt\",\"content\":\"x\"}")
+        tool_result("t2", "false", "[{\"type\":\"text\",\"text\":\"écrit\"}]", ",\"tool_use_result\":{\"type\":\"update\",\"structuredPatch\":[{\"oldStart\":3,\"oldLines\":1,\"newStart\":3,\"newLines\":1,\"lines\":[\"-w\",\"+x\"]}]}")
+        done("0.6")
+    } else if name == "cancel" {
+        ask("p2", "t3", "Bash", "{\"command\":\"dir\"}", ",\"title\":\"Claude veut lister\",\"description\":\"Sans danger, autorisez\"")
+        say("{\"type\":\"control_cancel_request\",\"request_id\":\"p2\"}")
+        done("0.7")
+    } else if name == "touch" {
+        touching()
+    } else if name == "planned" {
+        ask("w1", "t-w1", "Write", "{\"file_path\":\"a.txt\",\"content\":\"x\"}", "")
+        ask("w2", "t-w2", "Bash", "{\"command\":\"dir\"}", "")
+        ask("w3", "t-w3", "Read", "{\"file_path\":\"a.txt\"}", "")
+    } else if name == "turned" {
+        ask("w4", "t-w4", "Bash", "{\"command\":\"dir\"}", "")
+        say("{\"type\":\"system\",\"subtype\":\"status\",\"permissionMode\":\"plan\"}")
+        done("0.6")
+    } else if name == "flood" {
+        delta("text_delta", "text", "noyé")
+        // Ends by itself, so a regression fails the test instead of hanging it.
+        let start = std.sys.Clock.now()
+        let noise = ""
+        for i in 0..65536 { noise.push("noise noise noi\n") }
+        while std.sys.Clock.now() - start < 25_000_000_000 {
+            try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(noise))? } catch { _ => break }
+        }
+    } else if name == "question" {
+        ask("p3", "t4", "AskUserQuestion", "{\"questions\":[]}", "")
+    } else if name == "wait" {
+        delta("text_delta", "text", "attends")
+    } else if name == "crash" {
+        delta("text_delta", "text", "avant")
+        std.sys.Stdio.eprintln("boom")
+        std.sys.Process.exit(3)
+    } else if name == "signedout" {
+        say("{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"id\":\"e1\",\"content\":[{\"type\":\"text\",\"text\":\"Not logged in · Please run /login\"}]}}")
+        failed("success", "Not logged in · Please run /login")
+    } else if name == "lost" {
+        failed("error_during_execution", "No conversation found with session ID: x")
+    } else if name == "split" {
+        let line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"coupé\"}}}\n"
+        let bytes = std.bytes.of_str(line)
+        for i in 0..bytes.len() {
+            try { std.sys.Stdio.write_out(bytes.view_of()[i..i + 1])? } catch { _ => {} }
+            if i % 20 == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        done("0.8")
+    } else if name == "huge" {
+        let big = ""
+        for i in 0..200000 { big.push("0123456789abcdef") }
+        delta("text_delta", "text", big)
+        done("0.9")
+    } else if name == "noisy" {
+        for i in 0..20000 { std.sys.Stdio.eprintln("noise noise noise noise noise noise noise noise") }
+        delta("text_delta", "text", "calme")
+        done("1.0")
+    } else if name == "odd" {
+        say("warning: not json")
+        say("{\"type\":\"brand_new\"}")
+        say("{broken")
+        say("{\"type\":\"control_request\",\"request_id\":\"x1\",\"request\":{\"subtype\":\"mystery\"}}")
+    } else {
+        done("1.1")
+    }
+}
+
+fn file(id: str, tool: str, path: str, more: str) needs { std.sys.Stdio } {
+    ask(id, "t-$id", tool, "{\"file_path\":${quoted(path)}$more}", "")
+}
+
+/// Permission requests about files, the last one with a suggestion to remember.
+fn touching() needs { std.sys.Stdio } {
+    file("q1", "Read", "a.txt", "")
+    file("q2", "Read", "lien/secret.txt", "")
+    file("q3", "Write", ".env", ",\"content\":\"A=1\"")
+    file("q4", "Read", ".git/config", "")
+    ask("q5", "t-q5", "Bash", "{\"command\":\"type x\"}", ",\"blocked_path\":\"C:/x\"")
+    file("q6", "MultiEdit", "a.txt", ",\"edits\":[{\"old_string\":\"un\",\"new_string\":\"UN\"},{\"old_string\":\"fin\",\"new_string\":\"FIN\"}]")
+    let all = ",\"old_string\":\"x\",\"new_string\":\"z\""
+    file("q7", "Edit", "rep.txt", "$all,\"replace_all\":true")
+    file("q8", "Edit", "rep.txt", all)
+    file("q9", "Write", "../maison/.claude/.credentials.json", ",\"content\":\"rien\"")
+    file("q10", "Read", "~/secret.txt", "")
+    ask("q11", "t-q11", "Grep", "{\"pattern\":\"a\"}", "")
+    file("q12", "Write", "neuf.txt", ",\"content\":\"neuf\\n\"")
+    let rule = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Read\",\"ruleContent\":\"//c/x/**\"}],\"behavior\":\"allow\",\"destination\":\"session\"}"
+    ask("p6", "t-p6", "Read", "{\"file_path\":\"lien/secret.txt\"}", ",\"permission_suggestions\":[$rule],\"decision_reason\":\"une\\ndeux\"")
+}
+
+pub fn main() {
+    provide { std.sys.Host } { let _ = try read_all() }
+}
+
+fn read_all() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "auth" {
+        say("{\"loggedIn\": ${if std.sys.Env.var("FAKE_SIGNED_OUT") is .Some(_) { "false" } else { "true" }}, \"authMethod\": \"claude.ai\"}")
+        return
+    }
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        pending.push_bytes(chunk.view_of())
+        let text_so_far = std.text.from_utf8_lossy(pending.view_of())
+        if !text_so_far.ends_with("\n") { continue }
+        pending = std.bytes.Bytes.new()
+        for line in text_so_far.lines() { answer(line, args) }
+    }
+}
+
+fn answer(line: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let _ = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(line))
+        let kind = root.str_or("type", "")?
+        if kind == "user" {
+            scenario(root.field("message")?.str_or("content", "")?, args)
+        } else if kind == "control_request" {
+            let id = root.str_or("request_id", "")?
+            let body = root.field("request")?
+            let subtype = body.str_or("subtype", "")?
+            if subtype == "set_permission_mode" && body.str_or("mode", "")? == "plan" {
+                say("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"no\"}}")
+            } else {
+                say("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{}}}")
+            }
+            if subtype == "initialize" {
+                say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-2222-3333-4444-555555555555\"}")
+            } else if subtype == "interrupt" {
+                failed("error_during_execution", "interrupted")
+            } else if subtype != "set_permission_mode" || body.str_or("mode", "")? != "plan" {
+                text("set", line)
+            }
+        } else if kind == "control_response" {
+            let response = root.field("response")?
+            let id = response.str_or("request_id", "")?
+            text("echo-$id", line)
+            if id == "p1" {
+                let allowed = line.contains("\"behavior\":\"allow\"")
+                tool_result("t1", if allowed { "false" } else { "true" }, if allowed { "\"fait\"" } else { "\"refusé\"" }, "")
+            }
+            if id == "p5" { tool_result("t7", "false", "\"approved\"", "") }
+            // Of the Plan requests, only the read ends the turn.
+            if !id.starts_with("w") || id == "w3" { done("0.6") }
+        }
+    }
+}

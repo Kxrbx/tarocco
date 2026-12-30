@@ -1,0 +1,234 @@
+/// Drawing of diffs: the review with Garder / Annuler, and the read-only previews.
+namespace blocks
+
+/// Rows `[start, end)` as one node: backgrounds, line numbers, marker and wrapped text.
+fn diff_lines<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, rows: Vec<blocks.Row>, start: u64, end: u64, width: f32) {
+    let adv = mono_advance(mut v, 12.0)
+    // A preview of asked edits has no line numbers, so it keeps only the +/− column.
+    let numbered = false
+    for i in start..end { if rows[i].old > 0 || rows[i].new > 0 { numbered = true } }
+    let sign_at: f32 = if numbered { adv * 9.0 + 12.0 } else { 12.0 }
+    let gutter: f32 = sign_at + adv * 2.0 + 4.0
+    let cols = columns(width - gutter - 12.0, adv)
+    let wrapped: Vec<Vec<blocks.Piece>> = []
+    let first: Vec<u64> = []
+    let owner: Vec<u64> = []
+    let spoken = ""
+    for r in start..end {
+        let line = visible(rows[r].text.replace("\t", "    "))
+        spoken.push(if rows[r].kind is .Add { "+ " } else if rows[r].kind is .Del { "- " } else { "  " })
+        spoken.push(line)
+        spoken.push("\n")
+        let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: line.len(), tone: .Plain }]
+        let before = wrapped.len()
+        mono_rows(line, spans, cols, mut wrapped)
+        first.push(before)
+        for _ in before..wrapped.len() { owner.push(r) }
+    }
+    let height = wrapped.len().to_f32() * MONO_LINE
+    v.col_ix(ix, ui.Box { h: .Fixed { pt: height } }) { mut v =>
+        v.describe_label(spoken)
+        for i in 0..wrapped.len() {
+            let row = rows[owner[i]]
+            let y = i.to_f32() * MONO_LINE
+            if row.kind is .Context { continue }
+            let add = row.kind is .Add
+            fill(mut v, 0.0, y, width, MONO_LINE, if add { p.add_bg } else { p.del_bg })
+            fill(mut v, 0.0, y, 2.0, MONO_LINE, if add { p.plus } else { p.minus })
+        }
+        for i in 0..wrapped.len() {
+            let r = owner[i]
+            let y = i.to_f32() * MONO_LINE
+            let color = match rows[r].kind { .Add => p.add_text, .Del => p.del_text, .Context => p.muted_fg }
+            if first[r - start] == i {
+                if rows[r].old > 0 { mark(mut v, "${rows[r].old}", 8.0, y, adv * 5.0 + 8.0, MONO_LINE, p.muted_fg, font(11.0, ui.FACE_MONO)) }
+                if rows[r].new > 0 { mark(mut v, "${rows[r].new}", 8.0 + adv * 4.5, y, adv * 5.0 + 8.0, MONO_LINE, p.muted_fg, font(11.0, ui.FACE_MONO)) }
+                if !(rows[r].kind is .Context) {
+                    mark(mut v, if rows[r].kind is .Add { "+" } else { "−" }, sign_at, y, adv * 2.0, MONO_LINE, color, font(12.0, ui.FACE_MONO))
+                }
+            }
+            for piece in wrapped[i] {
+                let body = if rows[r].kind is .Context { p.muted_fg } else { p.fg }
+                mark(mut v, piece.text, gutter + piece.col.to_f32() * adv, y, piece.len.to_f32() * adv + 24.0, MONO_LINE, body, font(12.0, ui.FACE_MONO))
+            }
+        }
+    }
+}
+
+fn note_row<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, text: str) {
+    let bg = boxed(mut v, p.field, 0.0)
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
+        say(mut v, "t", text, p.muted_fg, 11.5, ui.FACE_REGULAR)
+    }
+}
+
+fn unchanged(n: u64) -> str {
+    if n == 1 { "⋯ 1 ligne inchangée" } else { "⋯ $n lignes inchangées" }
+}
+
+/// The rows to draw in a capped preview: very long lines are cut too. Returns how many were.
+fn clip_rows(rows: Vec<blocks.Row>, take: u64, cap: u64) -> (Vec<blocks.Row>, u64) {
+    let out: Vec<blocks.Row> = []
+    let cut: u64 = 0
+    for i in 0..take {
+        let text = rows[i].text.clone()
+        if cap != std.u64.MAX && text.len() > 600 {
+            text = text[0..text.floor_char_boundary(600)].clone()
+            text.push(" … (ligne tronquée)")
+            cut += 1
+        }
+        out.push(blocks.Row { kind: rows[i].kind, old: rows[i].old, new: rows[i].new, text })
+    }
+    (move out, cut)
+}
+
+/// The diff a tool made or asks to make, without review buttons, at most `cap` lines of it.
+/// Returns how many lines are not shown in full.
+fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str, width: f32, cap: u64) -> u64 {
+    let files = parse_patch(patch)
+    let frame = framed(mut v, p.code_bg, p.border, 12.0)
+    let hidden: u64 = 0
+    v.col(key, ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 1.0, right: 1.0, bottom: 6.0 } }) { mut v =>
+        let budget = cap
+        let ix: u64 = 0
+        for f in files {
+            if budget == 0 {
+                hidden += 1
+                for h in f.hunks { hidden += h.rows.len() }
+                continue
+            }
+            note_row(mut v, ix, p, visible(f.path()))
+            ix += 1
+            for h in f.hunks {
+                let take = std.num.min<u64>(h.rows.len(), budget)
+                if take > 0 {
+                    let (part, cut) = clip_rows(h.rows, take, cap)
+                    diff_lines(mut v, ix, p, part, 0, take, width - 2.0)
+                    hidden += cut
+                }
+                ix += 1
+                budget -= take
+                hidden += h.rows.len() - take
+            }
+        }
+        if files.len() == 0 {
+            // Not a unified diff: show the text itself rather than nothing.
+            let (head, more, _) = cap_output(patch, std.num.min<u64>(cap, 1u64 << 32), 0)
+            plain_area(mut v, "raw", p, "", if cap == std.u64.MAX { patch } else { head }, width, p.fg, false)
+            hidden += more
+        }
+    }
+    hidden
+}
+
+fn kind_badge(k: blocks.FileKind) -> str {
+    match k {
+        .New => "Nouveau"
+        .Deleted => "Supprimé"
+        .Renamed => "Renommé"
+        .Binary => "Binaire"
+        .Modified => ""
+    }
+}
+
+priv fn file_header(mut v: ui.View<blocks.Msg>, p: blocks.Pal, f: blocks.FilePatch) {
+    v.row("h", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        icon(mut v, "i", "doc.text", p.muted_fg, 13.0)
+        let name = if f.kind is .Renamed { "${f.old} → ${f.new}" } else { f.path() }
+        say(mut v, "n", visible(name), p.fg, 12.5, ui.FACE_MONO)
+        let badge = kind_badge(f.kind)
+        if !badge.is_empty() {
+            let bg = boxed(mut v, p.muted, 9999.0)
+            v.col("b", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 2.0), style: bg }) { mut v =>
+                say(mut v, "t", badge, p.muted_fg, 11.0, ui.FACE_MEDIUM)
+            }
+        }
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        say(mut v, "a", "+${f.add}", p.plus, 12.0, ui.FACE_MONO)
+        say(mut v, "d", "−${f.del}", p.minus, 12.0, ui.FACE_MONO)
+    }
+}
+
+priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, fi: u64, f: blocks.FilePatch, width: f32) {
+    let frame = framed(mut v, p.card, p.border, 16.0)
+    let path = f.path()
+    v.col_ix(fi, ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 1.0, right: 1.0, bottom: 8.0 } }) { mut v =>
+        file_header(mut v, p, f)
+        v.row("r", ui.Box {}) { mut v => divider(mut v, "d", p.line) }
+        let ix: u64 = 0
+        if f.hunks.len() == 0 {
+            let why = match f.kind {
+                .Binary => "Fichier binaire : aperçu indisponible"
+                .Renamed => "Renommé sans modification du contenu"
+                .New => "Nouveau fichier vide"
+                .Deleted => "Fichier vide supprimé"
+                .Modified => "Aucune ligne modifiée (droits ou mode du fichier)"
+            }
+            note_row(mut v, ix, p, why)
+        }
+        let budget: u64 = 600
+        let previous_end: u64 = 1
+        for hi in 0..f.hunks.len() {
+            if budget == 0 {
+                note_row(mut v, ix, p, "… suite non affichée : ouvrez le fichier pour tout relire")
+                break
+            }
+            let h_start = f.hunks[hi].a_start
+            if h_start > previous_end {
+                note_row(mut v, ix, p, unchanged(h_start - previous_end))
+                ix += 1
+            }
+            previous_end = h_start + f.hunks[hi].a_count
+            v.row_ix(ix, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 16.0, right: 8.0 } }) { mut v =>
+                let _h = f.hunks[hi].a_start
+                let range = "@@ −${f.hunks[hi].a_start},${f.hunks[hi].a_count} +${f.hunks[hi].b_start},${f.hunks[hi].b_count} @@"
+                say(mut v, "r", range, p.muted_fg, 11.0, ui.FACE_MONO)
+                v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+                button(mut v, "u", "Annuler", p, .Ghost, .RevertHunk { file: path.clone(), hunk: hi })
+                button(mut v, "k", "Garder", p, .Soft, .KeepHunk { file: path.clone(), hunk: hi })
+            }
+            ix += 1
+            for s in stretches(f.hunks[hi].rows) {
+                if budget == 0 { break }
+                let fold = "$id/f$fi/$hi/${s.start}"
+                if s.fold {
+                    let open = c.open.contains(fold)
+                    let n = s.end - s.start
+                    fold_row(mut v, ix, p, open, unchanged(n), p.muted_fg, "", .ToggleFold(fold.clone()))
+                    ix += 1
+                    if !open { continue }
+                }
+                let end = std.num.min<u64>(s.end, s.start + budget)
+                diff_lines(mut v, ix, p, f.hunks[hi].rows, s.start, end, width - 4.0)
+                budget -= end - s.start
+                ix += 1
+            }
+        }
+    }
+}
+
+fn review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, patch: str, width: f32) {
+    let files = parse_patch(patch)
+    if files.len() == 0 {
+        let frame = framed(mut v, p.card, p.border, 16.0)
+        v.col("empty", ui.Box { style: frame, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 32.0) }) { mut v =>
+            icon(mut v, "i", "checkmark.circle", p.muted_fg, 22.0)
+            say(mut v, "t", "Aucune modification à relire", p.fg, 15.0, ui.FACE_SEMIBOLD)
+            say(mut v, "s", "Les fichiers modifiés par l’agent apparaîtront ici.", p.muted_fg, 13.0, ui.FACE_REGULAR)
+        }
+        return
+    }
+    let add: u64 = 0
+    let del: u64 = 0
+    for f in files {
+        add += f.add
+        del += f.del
+    }
+    v.row("sum", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let n = files.len()
+        say(mut v, "t", if n == 1 { "1 fichier modifié" } else { "$n fichiers modifiés" }, p.fg, 14.0, ui.FACE_SEMIBOLD)
+        say(mut v, "a", "+$add", p.plus, 12.5, ui.FACE_MONO)
+        say(mut v, "d", "−$del", p.minus, 12.5, ui.FACE_MONO)
+    }
+    for fi in 0..files.len() { file_card(c, mut v, p, id, fi, files[fi], width) }
+}

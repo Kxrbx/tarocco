@@ -1,0 +1,238 @@
+/// Draws parsed Markdown. Paragraphs without inline styling use the host's own wrapping; styled
+/// ones are broken into lines here, because `pkg/ui` text nodes carry a single style.
+namespace blocks
+
+priv fn face_of(r: blocks.Run, base: u8) -> u8 {
+    if r.code { return ui.FACE_MONO }
+    if r.italic { return if r.bold || base == ui.FACE_SEMIBOLD { FACE_BOLD_ITALIC } else { FACE_ITALIC } }
+    if r.bold { return ui.FACE_SEMIBOLD }
+    base
+}
+
+priv fn size_of(r: blocks.Run, size: f32) -> f32 { if r.code { size * 0.88 } else { size } }
+
+/// Summed per character so the host's small measure cache serves a whole thread.
+priv fn width_of<Msg>(mut v: ui.View<Msg>, text: str, f: ui.Font) -> f32 {
+    let w: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let n = char_at(text, at).1
+        // A lone space may measure as nothing, so it is measured between two letters.
+        w += if n == 1 && text.byte(at) == ' ' { v.measure_text("n n", f) - v.measure_text("nn", f) } else { v.measure_text(text[at..at + n], f) }
+        at += n
+    }
+    w
+}
+
+priv struct Seg {
+    run: u64
+    text: str
+    w: f32
+}
+
+/// Measures the tokens, cutting any word wider than a line.
+priv fn measured<Msg>(mut v: ui.View<Msg>, runs: Vec<blocks.Run>, size: f32, base: u8, max_w: f32) -> Vec<blocks.Tok> {
+    let out: Vec<blocks.Tok> = []
+    let last_code: u64 = std.u64.MAX
+    for t in tokens(runs) {
+        if t.newline { out.push(t); continue }
+        let f = font(size_of(runs[t.run], size), face_of(runs[t.run], base))
+        let text = runs[t.run].text[t.a..t.b]
+        let w = width_of(mut v, text, f)
+        // Inline code carries 8 points of padding, counted once per span.
+        if runs[t.run].code && last_code != t.run {
+            w += 10.0
+            last_code = t.run
+        }
+        if t.space || w <= max_w {
+            out.push(blocks.Tok { w, ..t })
+            continue
+        }
+        let start = t.a
+        let at = t.a
+        let used: f32 = 0.0
+        while at < t.b {
+            let n = char_at(runs[t.run].text, at).1
+            let cw = width_of(mut v, runs[t.run].text[at..at + n], f)
+            if used + cw > max_w - 12.0 && at > start {
+                out.push(blocks.Tok { run: t.run, a: start, b: at, w: used })
+                start = at
+                used = 0.0
+            }
+            used += cw
+            at += n
+        }
+        if at > start { out.push(blocks.Tok { run: t.run, a: start, b: at, w: used }) }
+    }
+    out
+}
+
+priv fn segments(runs: Vec<blocks.Run>, toks: Vec<blocks.Tok>, first: u64, end: u64) -> Vec<Seg> {
+    let a = first
+    let b = end
+    while a < b && toks[a].space { a += 1 }
+    while b > a && (toks[b - 1].space || toks[b - 1].newline) { b -= 1 }
+    let out: Vec<Seg> = []
+    let i = a
+    while i < b {
+        let run = toks[i].run
+        let j = i
+        let w: f32 = 0.0
+        while j < b && toks[j].run == run {
+            w += toks[j].w
+            j += 1
+        }
+        out.push(Seg { run, text: runs[run].text[toks[i].a..toks[j - 1].b].clone(), w })
+        i = j
+    }
+    out
+}
+
+priv fn plain(runs: Vec<blocks.Run>) -> bool {
+    for r in runs {
+        if r.bold || r.italic || r.code || r.strike || !r.link.is_empty() { return false }
+    }
+    true
+}
+
+priv fn joined(runs: Vec<blocks.Run>) -> str {
+    let out = ""
+    for r in runs { out.push(r.text) }
+    out
+}
+
+priv fn segment(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, r: blocks.Run, s: Seg, size: f32, base: u8, color: ui.Color) {
+    let linked = !r.link.is_empty()
+    let ink_color = if linked { p.accent } else { color }
+    let sz = size_of(r, size)
+    let f = face_of(r, base)
+    if r.code {
+        let chip = boxed(mut v, p.muted, 6.0)
+        v.col_ix(ix, ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 1.0), style: chip }) { mut v =>
+            say(mut v, "t", s.text, ink_color, sz, f)
+        }
+    } else if linked || r.strike {
+        v.col_ix(ix, ui.Box { w: .Hug }) { mut v =>
+            if linked { fill(mut v, 0.0, sz * 1.3, s.w, 1.0, ink_color) }
+            if r.strike { fill(mut v, 0.0, sz * 0.75, s.w, 1.0, ink_color) }
+            say(mut v, "t", s.text, ink_color, sz, f)
+        }
+    } else {
+        let st = ink(mut v, ink_color, sz, f)
+        v.row_ix(ix, ui.Box { w: .Hug }) { mut v => v.text("t", s.text, st) }
+    }
+    if linked { v.on_click(.OpenLink(r.link.clone())) }
+}
+
+/// Styled text `width` points wide, keyed by `ix`.
+priv fn flow(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, runs: Vec<blocks.Run>, size: f32, base: u8, lh: f32, color: ui.Color, width: f32) {
+    if plain(runs) {
+        let st = v.style(ui.Style { color: .Some(color), font: ui.Font { size_pt: size, face: base, line_height: lh } })
+        v.col_ix(ix, ui.Box {}) { mut v => v.text("t", joined(runs), st) }
+        return
+    }
+    let max_w = width - 8.0
+    let toks = measured(mut v, runs, size, base, max_w)
+    let lines = wrap(toks, max_w)
+    v.col_ix(ix, ui.Box {}) { mut v =>
+        for l in 0..lines.len() {
+            let (first, end) = lines[l]
+            v.row_ix(l, ui.Box { h: .Fixed { pt: lh }, align: .Center }) { mut v =>
+                let segs = segments(runs, toks, first, end)
+                for s in 0..segs.len() {
+                    let seg = Seg { run: segs[s].run, text: segs[s].text.clone(), w: segs[s].w }
+                    segment(mut v, s, p, runs[seg.run], seg, size, base, color)
+                }
+            }
+        }
+    }
+}
+
+priv fn table(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, cells: Vec<Vec<Vec<blocks.Run>>>, width: f32) {
+    let cols = cells[0].len()
+    if cols == 0 { return }
+    let natural: Vec<f32> = Vec.filled(cols, 40.0)
+    for row in cells {
+        for c in 0..std.num.min<u64>(cols, row.len()) {
+            let base = ui.FACE_SEMIBOLD
+            let w: f32 = 34.0
+            for run in row[c] {
+                let pad: f32 = if run.code { 10.0 } else { 0.0 }
+                w += width_of(mut v, run.text, font(size_of(run, 14.0), face_of(run, base))) + pad
+            }
+            if w > natural[c] { natural[c] = w }
+        }
+    }
+    let total: f32 = 0.0
+    for w in natural { total += w }
+    // Too wide: narrow columns keep their width, the others share what is left.
+    if total > width {
+        let fair = width / cols.to_f32()
+        let small: f32 = 0.0
+        let big: f32 = 0.0
+        for w in natural { if w <= fair { small += w } else { big += w } }
+        let room = std.num.max<f32>(width - small, 60.0)
+        for c in 0..cols { if natural[c] > fair { natural[c] = natural[c] / big * room } }
+        total = width
+    }
+    let frame = framed(mut v, p.bg, p.border, 10.0)
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: total }, style: frame }) { mut v =>
+        for r in 0..cells.len() {
+            if r > 0 { v.row_ix(r * 2, ui.Box {}) { mut v => divider(mut v, "d", p.border) } }
+            let bg = boxed(mut v, if r == 0 { p.muted } else { p.bg }, 0.0)
+            v.row_ix(r * 2 + 1, ui.Box { style: bg }) { mut v =>
+                for c in 0..std.num.min<u64>(cols, cells[r].len()) {
+                    v.col_ix(c, ui.Box { w: .Fixed { pt: natural[c] }, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+                        flow(mut v, 0, p, cells[r][c], 14.0, if r == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, 20.0, p.fg, natural[c] - 24.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn node_body(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, n: blocks.Node, width: f32) {
+    let color = if n.quote > 0 { p.muted_fg } else { p.fg }
+    match n.kind {
+        .Para => flow(mut v, ix, p, n.runs, BODY, ui.FACE_REGULAR, LINE, color, width)
+        .Head => {
+            let size: f32 = if n.level == 1 { 21.0 } else if n.level == 2 { 18.5 } else if n.level == 3 { 16.5 } else { BODY }
+            v.col_ix(ix, ui.Box { pad: ui.Insets { top: if ix == 0 { 0.0 } else { 8.0 } } }) { mut v =>
+                flow(mut v, 0, p, n.runs, size, ui.FACE_SEMIBOLD, size * 1.45, p.fg, width)
+            }
+        }
+        .Code => code_block(mut v, ix, p, n.lang, n.code, width)
+        .Table => table(mut v, ix, p, n.cells, width)
+        .Rule => v.col_ix(ix, ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => divider(mut v, "d", p.border) }
+    }
+}
+
+/// A whole Markdown document as children of the open column.
+fn rich_text(mut v: ui.View<blocks.Msg>, p: blocks.Pal, nodes: Vec<blocks.Node>, width: f32) {
+    for i in 0..nodes.len() {
+        let indent = nodes[i].quote.to_f32() * 16.0 + nodes[i].depth.to_f32() * 22.0
+        let inner = std.num.max<f32>(width - indent, 120.0)
+        if indent == 0.0 {
+            node_body(mut v, i, p, nodes[i], inner)
+            continue
+        }
+        // List items sit closer together than paragraphs.
+        let pull: f32 = if i > 0 && nodes[i].depth > 0 && nodes[i - 1].depth > 0 { -6.0 } else { 0.0 }
+        v.row_ix(i, ui.Box { pad: ui.Insets { top: pull } }) { mut v =>
+            for q in 0..nodes[i].quote {
+                let bar = boxed(mut v, ui.Color.mix_srgb(p.bg, p.muted_fg, 0.35), 1.0)
+                v.col_ix(q, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fill }) { mut v =>
+                    v.rect("r", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar })
+                }
+            }
+            if nodes[i].depth > 0 {
+                v.col("m", ui.Box { w: .Fixed { pt: nodes[i].depth.to_f32() * 22.0 }, align: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                    v.row("r", ui.Box { w: .Hug, h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                        say(mut v, "t", nodes[i].marker, p.muted_fg, BODY, ui.FACE_REGULAR)
+                    }
+                }
+            }
+            v.col("b", ui.Box { w: .Fixed { pt: inner } }) { mut v => node_body(mut v, 0, p, nodes[i], inner) }
+        }
+    }
+}

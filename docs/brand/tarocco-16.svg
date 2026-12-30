@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<title>Tarocco - 16 and 20 px drawing for the .ico</title>
+<path fill="#D0304A" fill-rule="evenodd" d="M0 128A128 128 0 1 1 256 128A128 128 0 1 1 0 128ZM24 128A104 104 0 1 1 232 128A104 104 0 1 1 24 128Z"/>
+<path fill="#D0304A" d="M128.44 128L65.37 180.93A82 82 0 0 1 65.37 75.07Z"/>
+<path fill="#D0304A" d="M187.56 128L97.06 52.06A82 82 0 1 1 97.06 203.94Z"/>
+</svg>

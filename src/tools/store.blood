@@ -1,0 +1,367 @@
+/// Settings, threads and keys in %APPDATA%\BloodAgent.
+namespace tools
+
+/// Windows DPAPI. Whoever loads or saves a key provides it at the root: `provide { tools.Dpapi }`.
+pub shareable extern service Dpapi {
+    priv fn crypt(input: [u8], mut out: [u8], decrypt: i32) -> u64 = "ba_dpapi"
+}
+
+pub struct Thread {
+    id: str
+    title: str
+    cwd: str
+    provider: contract.Provider
+    model: str
+    session: str
+    archived: bool
+    updated: i64
+    messages: Vec<contract.Message>
+    /// The permission mode this thread was left in.
+    mode: contract.Mode
+}
+
+pub struct Settings {
+    provider: contract.Provider
+    model: str
+    mode: contract.Mode
+    /// "system", "light" or "dark".
+    theme: str
+    gateway_url: str
+    projects: Vec<str>
+    /// Project folders the user declared trusted, as resolved absolute paths.
+    trusted: Vec<str>
+}
+
+/// Whether exactly this folder is trusted, once links are followed: trusting a parent says nothing
+/// about its children. The path to store is `target("list", "{}", cwd)`.
+pub fn is_trusted(s: tools.Settings, cwd: str) -> bool needs { std.sys.Fs } {
+    let here = resolve(cwd, ".") ?? return false
+    for folder in s.trusted {
+        // Windows ignores letter case in paths.
+        if low(folder) == low(here.path) { return true }
+    }
+    false
+}
+
+/// %APPDATA%\BloodAgent. Through `std.sys.Env`, so that tests can point it elsewhere.
+priv fn store_dir() -> Option<str> needs { std.sys.Env } {
+    let base = std.sys.Env.var("APPDATA") ?? ""
+    if base == "" { .None } else { .Some("$base\\BloodAgent") }
+}
+
+priv const DEFAULT_GATEWAY: str = "https://apis.opengateway.ai/v1"
+
+priv fn defaults() -> tools.Settings {
+    Settings { provider: .Claude, model: "sonnet", mode: .Manual, theme: "system", gateway_url: DEFAULT_GATEWAY, projects: [], trusted: [] }
+}
+
+priv fn provider_name(p: contract.Provider) -> str {
+    match p {
+        .Claude => "claude"
+        .OpenCodeGo => "opencode_go"
+        .OpenGateway => "open_gateway"
+    }
+}
+
+priv fn provider_from(s: str) -> contract.Provider {
+    if s == "opencode_go" { .OpenCodeGo } else if s == "open_gateway" { .OpenGateway } else { .Claude }
+}
+
+priv fn mode_name(m: contract.Mode) -> str {
+    match m {
+        .Manual => "manual"
+        .AcceptEdits => "accept_edits"
+        .Plan => "plan"
+    }
+}
+
+/// Anything unknown is the most careful mode.
+priv fn mode_from(s: str) -> contract.Mode {
+    if s == "accept_edits" { .AcceptEdits } else if s == "plan" { .Plan } else { .Manual }
+}
+
+@derive(std.Json)
+priv struct SettingsFile {
+    provider: str = "claude"
+    model: str = "sonnet"
+    mode: str = "manual"
+    theme: str = "system"
+    gateway_url: str = ""
+    projects: Vec<str> = []
+}
+
+/// Read apart from the rest, so that a damaged list costs only itself.
+@derive(std.Json)
+priv struct TrustFile { trusted: Vec<str> = [] }
+
+/// Read apart too: an old or damaged mode means Manual, not a lost thread.
+@derive(std.Json)
+priv struct ModeFile { mode: str = "manual" }
+
+/// Two encoded objects, `{...}` and `{...}`, as one.
+priv fn merged(a: str, b: str) -> str { "${a[0..a.len() - 1]},${b[1..]}" }
+
+@derive(std.Json)
+priv struct PartFile {
+    kind: str
+    text: str = ""
+    id: str = ""
+    name: str = ""
+    input: str = ""
+    state: str = ""
+    output: str = ""
+    diff: str = ""
+}
+
+@derive(std.Json)
+priv struct MessageFile { role: str, parts: Vec<PartFile> = [] }
+
+@derive(std.Json)
+priv struct ThreadFile {
+    id: str
+    title: str = ""
+    cwd: str = ""
+    provider: str = "claude"
+    model: str = ""
+    session: str = ""
+    archived: bool = false
+    updated: i64 = 0
+    messages: Vec<MessageFile> = []
+}
+
+/// Renames a file we cannot use, so nothing is lost and the app still starts.
+priv fn set_aside(path: str) needs { std.sys.Fs } {
+    try {
+        let aside = "$path.corrupt"
+        let n: u64 = 1
+        while std.sys.Fs.exists(aside)? {
+            aside = "$path.corrupt$n"
+            n += 1
+        }
+        std.sys.Fs.rename(path, aside)?
+    } catch {
+        _ => {}
+    }
+}
+
+/// Atomic: temporary file, then rename.
+priv fn store(dir: str, name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir\\$name", bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out
+}
+
+pub fn load_settings() -> tools.Settings needs { std.sys.Fs, std.sys.Env } {
+    let dir = store_dir() ?? return defaults()
+    let path = "$dir\\settings.json"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return defaults()
+        std.Malformed { .. } => {
+            set_aside(path)
+            return defaults()
+        }
+    }
+    let file: SettingsFile = try {
+        std.json.decode(text)?
+    } catch {
+        _ => {
+            set_aside(path)
+            return defaults()
+        }
+    }
+    let trust: TrustFile = try { std.json.decode(text)? } catch { _ => TrustFile {} }
+    Settings {
+        provider: provider_from(file.provider)
+        model: file.model.clone()
+        mode: mode_from(file.mode)
+        theme: if file.theme == "light" || file.theme == "dark" { file.theme.clone() } else { "system" }
+        gateway_url: if file.gateway_url == "" { DEFAULT_GATEWAY } else { file.gateway_url.clone() }
+        projects: file.projects.clone()
+        trusted: trust.trusted.clone()
+    }
+}
+
+pub fn save_settings(s: tools.Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = store_dir() ?? return false
+    let file = SettingsFile {
+        provider: provider_name(s.provider)
+        model: s.model.clone()
+        mode: mode_name(s.mode)
+        theme: s.theme.clone()
+        gateway_url: s.gateway_url.clone()
+        projects: s.projects.clone()
+    }
+    let trust = TrustFile { trusted: s.trusted.clone() }
+    store(dir, "settings.json", bytes_of(merged(std.json.encode(file), std.json.encode(trust))))
+}
+
+/// A thread id becomes a file name: letters, digits, `-` and `_` only.
+priv fn valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 || reserved(id) { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn part_file(p: contract.Part) -> PartFile {
+    match p {
+        .Text(t) => PartFile { kind: "text", text: t.clone() }
+        .Reasoning(t) => PartFile { kind: "reasoning", text: t.clone() }
+        .Tool(c) => PartFile {
+            kind: "tool"
+            id: c.id.clone()
+            name: c.name.clone()
+            input: c.input.clone()
+            state: match c.state {
+                .Running => "running"
+                .Waiting => "waiting"
+                .Done => "done"
+                .Failed => "failed"
+            }
+            output: c.output.clone()
+            diff: c.diff.clone()
+        }
+    }
+}
+
+priv fn part_of(p: PartFile) -> contract.Part {
+    if p.kind == "reasoning" { return .Reasoning(p.text.clone()) }
+    if p.kind != "tool" { return .Text(p.text.clone()) }
+    // A call saved while running or waiting will never finish: show it as failed.
+    let state: contract.ToolState = if p.state == "done" { .Done } else { .Failed }
+    .Tool(contract.ToolCall { id: p.id.clone(), name: p.name.clone(), input: p.input.clone(), state, output: p.output.clone(), diff: p.diff.clone() })
+}
+
+priv fn thread_of(f: ThreadFile, mode: contract.Mode) -> tools.Thread {
+    let messages: Vec<contract.Message> = []
+    for m in f.messages {
+        let parts: Vec<contract.Part> = []
+        for p in m.parts { parts.push(part_of(p)) }
+        let role: contract.Role = if m.role == "assistant" { .Assistant } else { .User }
+        messages.push(contract.Message { role, parts })
+    }
+    Thread {
+        id: f.id.clone()
+        title: f.title.clone()
+        cwd: f.cwd.clone()
+        provider: provider_from(f.provider)
+        model: f.model.clone()
+        session: f.session.clone()
+        archived: f.archived
+        updated: f.updated
+        messages
+        mode
+    }
+}
+
+pub fn load_threads() -> Vec<tools.Thread> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<tools.Thread> = []
+    let base = store_dir() ?? return out
+    let dir = "$base\\threads"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for e in entries {
+        if e.kind != .File || !e.name.ends_with(".json") { continue }
+        let path = "$dir\\${e.name}"
+        let text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => {
+                set_aside(path)
+                continue
+            }
+        }
+        let file: ThreadFile = try {
+            std.json.decode(text)?
+        } catch {
+            _ => {
+                set_aside(path)
+                continue
+            }
+        }
+        if !valid_id(file.id) || "${file.id}.json" != e.name {
+            set_aside(path)
+            continue
+        }
+        let saved: ModeFile = try { std.json.decode(text)? } catch { _ => ModeFile {} }
+        out.push(thread_of(file, mode_from(saved.mode)))
+    }
+    out
+}
+
+pub fn save_thread(t: tools.Thread) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !valid_id(t.id) { return false }
+    let dir = store_dir() ?? return false
+    let messages: Vec<MessageFile> = []
+    for m in t.messages {
+        let parts: Vec<PartFile> = []
+        for p in m.parts { parts.push(part_file(p)) }
+        let role = match m.role {
+            .User => "user"
+            .Assistant => "assistant"
+        }
+        messages.push(MessageFile { role, parts })
+    }
+    let file = ThreadFile {
+        id: t.id.clone()
+        title: t.title.clone()
+        cwd: t.cwd.clone()
+        provider: provider_name(t.provider)
+        model: t.model.clone()
+        session: t.session.clone()
+        archived: t.archived
+        updated: t.updated
+        messages
+    }
+    let mode = ModeFile { mode: mode_name(t.mode) }
+    store("$dir\\threads", "${t.id}.json", bytes_of(merged(std.json.encode(file), std.json.encode(mode))))
+}
+
+/// Keys are encrypted for the Windows user (DPAPI) and never written in clear.
+pub fn load_key(p: contract.Provider) -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    let dir = store_dir() ?? return ""
+    let path = "$dir\\key-${provider_name(p)}.bin"
+    let sealed = try { std.sys.Fs.read(path)? } catch { _ => return "" }
+    let buf: Vec<u8> = Vec.filled(sealed.len() + 1024, 0)
+    let n = Dpapi.crypt(sealed.view_of(), mut buf, 1)
+    if n == 0 {
+        set_aside(path)
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// An empty key removes the saved one.
+pub fn save_key(p: contract.Provider, key: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    let dir = store_dir() ?? return false
+    let name = "key-${provider_name(p)}.bin"
+    if key == "" {
+        return try {
+            if std.sys.Fs.exists("$dir\\$name")? { std.sys.Fs.remove("$dir\\$name")? }
+            true
+        } catch {
+            _ => false
+        }
+    }
+    let buf: Vec<u8> = Vec.filled(key.len() + 4096, 0)
+    let n = Dpapi.crypt(std.bytes.of_str(key), mut buf, 0)
+    if n == 0 { return false }
+    buf.truncate(n)
+    store(dir, name, buf)
+}

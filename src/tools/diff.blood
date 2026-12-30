@@ -1,0 +1,105 @@
+/// Unified diff for `write`, `edit` and untracked files. `pkg/diff` exports C callbacks that every
+/// consumer of this package would have to approve, so it is not used.
+namespace tools
+
+priv struct Op { mark: u8, line: str }
+
+/// A last line without newline carries git's marker, so that it differs from the same line with one.
+priv fn lines_of(text: str) -> Vec<str> {
+    if text == "" { return [] }
+    let parts = text.split("\n")
+    let out: Vec<str> = [p.clone() for p in parts]
+    if text.ends_with("\n") { out.truncate(out.len() - 1) } else { out[out.len() - 1].push("\n\\ No newline at end of file") }
+    out
+}
+
+/// Longest common subsequence of the lines between the common head and tail.
+priv fn line_ops(a: Vec<str>, b: Vec<str>) -> Vec<Op> {
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    // shortcut: past 4 million line pairs the change shows as one block; use Myers if that matters.
+    let fits = n * m <= 4_000_000
+    let width = m + 1
+    let table: Vec<u32> = Vec.filled(if fits { (n + 1) * width } else { 0 }, 0)
+    if fits {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let j = m
+            while j > 0 {
+                j -= 1
+                table[i * width + j] = if a[head + i] == b[head + j] {
+                    table[(i + 1) * width + j + 1] + 1
+                } else {
+                    std.num.max(table[(i + 1) * width + j], table[i * width + j + 1])
+                }
+            }
+        }
+    }
+    let ops: Vec<Op> = []
+    for k in 0..head { ops.push(Op { mark: ' ', line: a[k].clone() }) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if fits && i < n && j < m && a[head + i] == b[head + j] {
+            ops.push(Op { mark: ' ', line: a[head + i].clone() })
+            i += 1
+            j += 1
+        } else if i < n && (j == m || !fits || table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+            ops.push(Op { mark: '-', line: a[head + i].clone() })
+            i += 1
+        } else {
+            ops.push(Op { mark: '+', line: b[head + j].clone() })
+            j += 1
+        }
+    }
+    for k in a.len() - tail..a.len() { ops.push(Op { mark: ' ', line: a[k].clone() }) }
+    ops
+}
+
+/// Git-style diff of two LF texts with 3 lines of context; "" when they are equal.
+priv fn unified(old: str, new: str, rel: str, existed: bool) -> str {
+    let ops = line_ops(lines_of(old), lines_of(new))
+    let near: Vec<bool> = Vec.filled(ops.len(), false)
+    for i in 0..ops.len() {
+        if ops[i].mark == ' ' { continue }
+        for k in (if i < 3 { 0 } else { i - 3 })..std.num.min(i + 4, ops.len()) { near[k] = true }
+    }
+    let hunks = ""
+    let old_done: u64 = 0
+    let new_done: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        if !near[i] {
+            old_done += 1
+            new_done += 1
+            i += 1
+            continue
+        }
+        let body = ""
+        let olds: u64 = 0
+        let news: u64 = 0
+        while i < ops.len() && near[i] {
+            let mark = ops[i].mark
+            if mark != '+' { olds += 1 }
+            if mark != '-' { news += 1 }
+            body.push_byte(mark)
+            body.push("${ops[i].line}\n")
+            i += 1
+        }
+        let old_start = if olds == 0 { old_done } else { old_done + 1 }
+        let new_start = if news == 0 { new_done } else { new_done + 1 }
+        hunks.push("@@ -$old_start,$olds +$new_start,$news @@\n$body")
+        old_done += olds
+        new_done += news
+    }
+    if hunks == "" { return "" }
+    let tab = if rel.contains(" ") { "\t" } else { "" }
+    let mode = if existed { "" } else { "new file mode 100644\n" }
+    let from = if existed { "a/$rel$tab" } else { "/dev/null" }
+    "diff --git a/$rel b/$rel\n$mode--- $from\n+++ b/$rel$tab\n$hunks"
+}

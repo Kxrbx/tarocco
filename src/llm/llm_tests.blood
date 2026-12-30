@@ -1,0 +1,547 @@
+// Parsers on fixtures, then the whole engine against a scripted server on 127.0.0.1.
+namespace llm
+
+// ---- parsers ----
+
+test "sse: any cut, CRLF, comments, split UTF-8" {
+    let wire = std.bytes.of_str(": ping\r\n\r\ndata: {\"a\":\"é€🙂\"}\r\n\r\nevent: x\ndata:one\ndata: two\n\ndata: [DONE]\n\n")
+    for size in 1..12u64 {
+        let p = sse_new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + size, wire.len())
+            try { sse_feed(mut p, wire.view_of()[at..end], mut got)? } catch { _ => assert false }
+            at = end
+        }
+        assert std.text.join(got, "|") == "{\"a\":\"é€🙂\"}|one\ntwo|[DONE]"
+    }
+}
+
+test "url: https, or plain http on this machine only" {
+    assert parse_url("https://apis.opengateway.ai/v1/models").is_some()
+    assert parse_url("http://127.0.0.1:8080/v1").is_some()
+    assert parse_url("http://localhost/v1").is_some()
+    assert parse_url("http://[::1]:1234/v1").is_some()
+    assert parse_url("http://example.com/v1").is_none()
+    assert parse_url("http://127.0.0.1.example.com/v1").is_none()
+    assert parse_url("http://localhost@example.com/v1").is_none()
+    assert parse_url("https://user:pw@example.com/v1").is_none()
+    assert parse_url("https://example.com/v1\r\nX: y").is_none()
+    assert parse_url("ftp://example.com").is_none()
+    assert parse_url("https://example.com:99999/").is_none()
+}
+
+test "headers: injection refused, session only for OpenCode Go" {
+    assert request_headers(.OpenGateway, "k\r\nX-Evil: 1", "s").is_none()
+    assert request_headers(.OpenCodeGo, "k", "s\n").is_none()
+    let go = request_headers(.OpenCodeGo, "k", "thread-1") ?? ""
+    assert go.contains("x-opencode-session: thread-1\r\n") && go.contains("Authorization: Bearer k\r\n")
+    let gate = request_headers(.OpenGateway, "k", "thread-1") ?? ""
+    assert !gate.contains("x-opencode-session")
+}
+
+test "OpenCode Go never takes a base URL from the thread" {
+    let e = engine_new(job_for("http://127.0.0.1:1/v1", .OpenCodeGo))
+    assert e.base == "https://opencode.ai/inference/go/openai/v1"
+}
+
+test "tool calls assembled from fragments" {
+    let r = reply_new()
+    let out: Vec<contract.Event> = []
+    let chunks = [
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"list","arguments":""}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"x\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#,
+    ]
+    try { for c in chunks { reply_apply(mut r, c, mut out)? } } catch { _ => assert false }
+    assert r.calls.len() == 2
+    assert r.calls[0].name == "read_file" && r.calls[0].args == r#"{"path":"x"}"#
+    assert r.calls[1].name == "list" && r.calls[1].args == "{}"
+    assert r.finish == "tool_calls" && r.input == 12 && r.output == 3
+}
+
+test "history: every call gets a result, bad arguments are replaced" {
+    let call = contract.ToolCall { id: "c1", name: "t", input: "not json", state: .Running, output: "", diff: "" }
+    let history: Vec<contract.Message> = [
+        contract.Message { role: .User, parts: [.Text("go")] },
+        contract.Message { role: .Assistant, parts: [.Reasoning("hm"), .Text("a"), .Tool(call), .Text("b")] },
+    ]
+    let wire = history_messages(history)
+    assert wire.len() == 4
+    assert wire[1].contains("\"arguments\":\"{}\"")
+    assert wire[2].contains("\"tool_call_id\":\"c1\"") && wire[2].contains("No result")
+    assert wire[3] == "{\"role\":\"assistant\",\"content\":\"b\"}"
+    for m in wire { assert is_object(m) }
+}
+
+test "always allow: same file or command, never a repeated key" {
+    assert allow_key("write", r#"{"path":"a","content":"1"}"#) == allow_key("write", r#"{"content":"2","path":"a"}"#)
+    assert allow_key("write", r#"{"path":"a","content":"1"}"#) != allow_key("write", r#"{"path":"b","content":"1"}"#)
+    assert allow_key("shell", r#"{"command":"dir"}"#) != allow_key("shell", r#"{"command":"del x"}"#)
+    assert allow_key("shell", r#"{"command":"dir"}"#) != allow_key("shell", r#"{"command":"dir","shell":"cmd"}"#)
+    assert allow_key("grep", r#"{"path":"a","pattern":"x"}"#) != allow_key("grep", r#"{"path":"a","pattern":"y"}"#)
+    let twice = r#"{"path":"a","path":"b"}"#
+    assert allow_key("write", twice) == "write\n$twice"
+}
+
+test "model lists: chat models with tools only" {
+    let go = r#"{"data":[{"id":"a","name":"A","type":"chat","limit":{"context":100},"capabilities":{"tools":{"supported":true}}},{"id":"e","type":"embedding"},{"id":"n","type":"chat","capabilities":{"tools":{"supported":false}}}]}"#
+    let found = parse_models(.OpenCodeGo, go)
+    assert found.len() == 1 && found[0].id == "a" && found[0].name == "A" && found[0].context == 100
+    let gate = r#"{"data":[{"id":"x/chat","status":"active","endpoints":["chat_completions"],"modalities":{"output":["text"]},"context_window":200},{"id":"x/old","status":"retired","endpoints":["chat_completions"]},{"id":"x/image","endpoints":["images_generations"]},{"id":"x/resp","endpoints":["responses"]}]}"#
+    let other = parse_models(.OpenGateway, gate)
+    assert other.len() == 1 && other[0].name == "x/chat" && other[0].context == 200
+    assert parse_models(.OpenGateway, "<html>").is_empty()
+}
+
+test "errors are French and never carry the key" {
+    assert detail_of(r#"{"error":{"message":"bad sk-secret here"}}"#, "sk-secret") == "bad *** here"
+    assert status_error(401, "x").contains("Clé API refusée")
+    assert status_error(400, "context_length_exceeded").contains("trop long")
+    assert status_error(404, "").contains("Modèle indisponible")
+    assert net_error(12175).contains("Certificat")
+}
+
+// ---- engine against a local server ----
+
+struct Mock {
+    reply: str
+    /// Keep the connection open and silent until the client gives up.
+    hold: bool
+}
+
+fn answer(status: str, extra: str, body: str) -> llm.Mock {
+    llm.Mock { reply: "HTTP/1.1 $status\r\nContent-Type: text/event-stream\r\n${extra}Connection: close\r\n\r\n$body", hold: false }
+}
+
+fn events_of(chunks: Vec<str>, done: bool) -> str {
+    let body = ""
+    for c in chunks {
+        body.push("data: ")
+        body.push(c)
+        body.push("\n\n")
+    }
+    if done { body.push("data: [DONE]\n\n") }
+    body
+}
+
+fn says(text: str) -> str { "{\"choices\":[{\"delta\":{\"content\":${q(text)}}}]}" }
+fn stops() -> str { r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"# }
+
+/// A call for a command: it needs the user's yes in Manual mode.
+fn call_chunks() -> Vec<str> {
+    [
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"shell","arguments":"{\"command\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"echo blood\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+    ]
+}
+
+/// The request head and body, once `Content-Length` bytes of body have arrived.
+fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Net.recv(conn, mut got)? == 0 { break }
+        let text = try { std.text.from_utf8_slice(got.view_of())? } catch { _ => continue }
+        let head = try { text.find("\r\n\r\n")? } catch { _ => continue }
+        let want: u64 = 0
+        let top: str = text[0..head].clone()
+        for line in top.split("\r\n") {
+            if line.starts_with("Content-Length:") {
+                let digits: str = line[15..].clone()
+                want = try { std.num.parse_u64(digits.trim())? } catch { _ => 0u64 }
+            }
+        }
+        if text.len() >= head + 4 + want { break }
+    }
+    std.text.from_utf8_slice(got.view_of())?
+}
+
+fn serve(listener: std.os.Fd, script: Vec<llm.Mock>, seen: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    for step in script {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        seen.send(read_request(conn)?)
+        std.sys.Net.send(conn, std.bytes.of_str(step.reply))?
+        if step.hold {
+            let rest = std.bytes.Bytes.new()
+            while (std.sys.Net.recv(conn, mut rest) ?? 0) > 0 {}
+            seen.send("closed by client")
+        }
+    }
+}
+
+fn job_for(base: str, provider: contract.Provider) -> contract.Job {
+    contract.Job { provider, model: "m", mode: .Manual, cwd: "C:\\Windows\\Temp", session: "thread-1", base_url: base.clone(), key: "sk-test", history: [] }
+}
+
+/// What a scripted run produced: the events as text, and the requests the server saw.
+struct Trace {
+    log: str
+    requests: Vec<str>
+}
+
+/// Makes the junction `link` lead to `folder`.
+fn point(link: str, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.sys.Fs.exists(link)? { let _ = std.sys.Process.run(std.sys.Command.win_shell("cmd.exe", "rmdir \"$link\""))? }
+    let _ = std.sys.Process.run(std.sys.Command.win_shell("cmd.exe", "mklink /J \"$link\" \"$folder\""))?
+}
+
+/// Runs one turn (two with `again`). `allow` answers permission cards; `stop_at` is "", "text" or
+/// "ask" or "run" (once the command runs): when to send Interrupt; before answering, "vanish"
+/// removes the project folder and "move" repoints a junction.
+fn drive(script: Vec<llm.Mock>, allow: bool, stop_at: str, again: bool) -> llm.Trace
+    needs { llm.Http, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let job = job_for("http://127.0.0.1:$port/v1", .OpenGateway)
+    let doomed = "C:\\Windows\\Temp\\blood-llm-$port"
+    let log = ""
+    let link = "$doomed\\project\\link"
+    // Scripts that work in a project folder of their own.
+    let in_project = stop_at == "move" || stop_at == "plan" || stop_at == "repoint" || stop_at == "env"
+    // "move" leads the junction outside the project, "repoint" to another folder inside it.
+    let side = if stop_at == "repoint" { "$doomed\\project" } else { doomed.clone() }
+    if stop_at == "vanish" || stop_at == "run" {
+        std.sys.Fs.make_dir_all(doomed)?
+        job.cwd = doomed.clone()
+    }
+    if in_project {
+        std.sys.Fs.make_dir_all("$doomed\\project")?
+        std.sys.Fs.make_dir_all("$side\\a")?
+        std.sys.Fs.make_dir_all("$side\\b")?
+        try { point(link, "$side\\a")? } catch { _ => log.push("[no junction]") }
+        job.cwd = "$doomed\\project"
+    }
+    if stop_at == "plan" { job.mode = .AcceptEdits }
+    if stop_at == "readonly" { job.mode = .Plan }
+
+    let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move cmds)
+    let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move events)
+    let seen: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move seen)
+
+    let requests: Vec<str> = []
+    let holds = false
+    for step in script { holds = holds || step.hold }
+    scope {
+        let server = fork { try { serve(listener, script, seen)? } catch { _ => {} } }
+        let engine = fork { run(job, cmds, events) }
+        cmds.send(.Send("hello"))
+        let stopped: u64 = 0
+        let turns: u64 = if again { 2 } else { 1 }
+        while true {
+            let got = events.recv_timeout(20_000_000_000)
+            let .Ok(event) = move got else { log.push("[timeout]"); break }
+            match move event {
+                .Text(t) => {
+                    log.push("[text:$t]")
+                    if stop_at == "text" && stopped == 0 {
+                        stopped = std.sys.Clock.now()
+                        cmds.send(.Interrupt)
+                    }
+                }
+                .Reasoning(t) => log.push("[think:$t]")
+                .ToolStart(call) => log.push("[start:${call.name} ${call.input}]")
+                .ToolEnd { id, ok, output, diff } => log.push("[end:$id $ok $output]")
+                .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+                    log.push("[ask:$tool]")
+                    if stop_at == "env" { log.push("[card:$outside|$target|$reason|$diff]") }
+                    if stop_at == "ids" { log.push("[id:$request]") }
+                    if stop_at == "plan" { cmds.send(.SetMode(.Plan)) }
+                    if stop_at == "vanish" { try { std.sys.Fs.remove_tree(doomed)? } catch { _ => log.push("[not removed]") } }
+                    if stop_at == "move" { try { point(link, "$doomed\\b")? } catch { _ => log.push("[not moved]") } }
+                    if stop_at == "ask" { cmds.send(.Interrupt) } else { cmds.send(.Answer { request, allow, always: true }) }
+                    if stop_at == "run" {
+                        // Wait for the command to be running before interrupting it.
+                        for i in 0..400u64 {
+                            if try { std.sys.Fs.exists("$doomed\\started.txt")? } catch { _ => false } { break }
+                            std.sys.Clock.sleep(std.time.millis(50))
+                        }
+                        stopped = std.sys.Clock.now()
+                        cmds.send(.Interrupt)
+                    }
+                }
+                .AskCancelled(_) => log.push("[cancelled]")
+                .Usage { input, output, cost_usd } => log.push("[usage:$input/$output]")
+                .TurnEnd { error } => {
+                    log.push("[turn:$error]")
+                    turns -= 1
+                    if turns == 0 { break }
+                    if stop_at == "repoint" { try { point(link, "$side\\b")? } catch { _ => log.push("[not moved]") } }
+                    cmds.send(.Send("again"))
+                }
+                _ => {}
+            }
+        }
+        if stopped != 0 && std.sys.Clock.now() - stopped > 1_500_000_000 { log.push("[slow stop]") }
+        // The server reports the client hanging up; wait for it before shutting down.
+        let waiting = holds
+        while waiting {
+            match seen.recv_timeout(3_000_000_000) {
+                .Ok(text) => {
+                    if text == "closed by client" { waiting = false }
+                    requests.push(text)
+                }
+                .Err(_) => break
+            }
+        }
+        cmds.send(.Shutdown)
+        let _ = std.tasks.Task.join_ok(move engine)
+        std.tasks.Task.cancel(move server)
+    }
+    while seen.try_recv() is .Ok(text) { requests.push(text) }
+    if stop_at == "move" || stop_at == "plan" {
+        for file in ["a\\x.txt", "b\\x.txt", "project\\ran.txt", "project\\x.txt"] {
+            if try { std.sys.Fs.exists("$doomed\\$file")? } catch { _ => true } { log.push("[written]") }
+        }
+    }
+    if in_project {
+        // The junction goes first, so that removing the folder never goes through it.
+        try { let _ = std.sys.Process.run(std.sys.Command.win_shell("cmd.exe", "rmdir \"$link\""))? } catch { _ => {} }
+    }
+    if stop_at == "run" {
+        let child = try { std.num.parse_u64(std.sys.Fs.read_text("$doomed\\pid.txt")?.trim())? } catch { _ => 0u64 }
+        // Signal 0 only asks whether the process exists.
+        if child == 0 || try { std.sys.Process.kill(child, 0)?; true } catch { _ => false } { log.push("[child alive]") }
+    }
+    if in_project || stop_at == "run" { try { std.sys.Fs.remove_tree(doomed)? } catch { _ => {} } }
+    llm.Trace { log, requests }
+}
+
+test "engine: fragments, reasoning, usage, headers" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let body = events_of([r#"{"choices":[{"delta":{"reasoning_content":"mm"}}]}"#, says("Bon"), says("jour é🙂"), stops(), r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#], true)
+        let t = drive([answer("200 OK", "", body)], true, "", false)?
+        assert t.log == "[think:mm][text:Bon][text:jour é🙂][usage:5/2][turn:]"
+        assert t.requests.len() == 1
+        assert t.requests[0].contains("POST /v1/chat/completions")
+        assert t.requests[0].contains("Authorization: Bearer sk-test")
+        assert t.requests[0].contains("User-Agent: Tarocco/0.1")
+        assert !t.requests[0].contains("x-opencode-session")
+        assert t.requests[0].contains("\"content\":\"hello\"")
+    }
+}
+
+test "engine: tool loop, permission accepted then remembered" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = events_of(call_chunks(), true)
+        let end = events_of([says("fini"), stops()], true)
+        let t = drive([answer("200 OK", "", ask), answer("200 OK", "", ask), answer("200 OK", "", end)], true, "", false)?
+        // Asked once for two identical commands.
+        assert t.log.split("[ask:shell]").len() == 2
+        assert t.log.split("[end:").len() == 3
+        assert t.log.ends_with("[text:fini][turn:]")
+        assert t.requests.len() == 3
+        assert t.requests[1].contains("\"tool_call_id\":\"c1\"")
+        // The provider reused the id: the second call got its own.
+        assert t.requests[2].contains("\"tool_call_id\":\"call_2\"")
+    }
+}
+
+test "engine: permission refused goes back to the model" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = events_of(call_chunks(), true)
+        let end = events_of([says("ok"), stops()], true)
+        let t = drive([answer("200 OK", "", ask), answer("200 OK", "", end)], false, "", false)?
+        assert t.log.contains("[end:c1 false Refused by the user.")
+        assert t.log.ends_with("[turn:]")
+        assert t.requests[1].contains("Refused by the user.")
+    }
+}
+
+test "engine: interrupt while the server is silent" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let held = llm.Mock { reply: answer("200 OK", "", events_of([says("début")], false)).reply, hold: true }
+        let t = drive([held], true, "text", false)?
+        assert t.log == "[text:début][turn:]"
+        assert t.requests.len() == 2 && t.requests[1] == "closed by client"
+    }
+}
+
+test "engine: 401 is explained, without the key" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let t = drive([answer("401 Unauthorized", "", r#"{"error":{"message":"invalid key sk-test"}}"#)], true, "", false)?
+        assert t.log.contains("Clé API refusée")
+        assert !t.log.contains("sk-test")
+        assert t.requests.len() == 1
+    }
+}
+
+test "engine: 429 is retried after Retry-After" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let end = events_of([says("enfin"), stops()], true)
+        let t = drive([answer("429 Too Many Requests", "Retry-After: 1\r\n", "{}"), answer("200 OK", "", end)], true, "", false)?
+        assert t.log == "[text:enfin][turn:]"
+        assert t.requests.len() == 2
+    }
+}
+
+test "engine: a long Retry-After is reported, not waited for" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let t = drive([answer("429 Too Many Requests", "Retry-After: 3600\r\n", "{}")], true, "", false)?
+        assert t.log.contains("Limite d'utilisation") && t.log.contains("60 min")
+        assert t.requests.len() == 1
+    }
+}
+
+test "engine: a redirect is not followed" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let t = drive([answer("307 Temporary Redirect", "Location: http://127.0.0.1:9/steal\r\n", "")], true, "", false)?
+        assert t.log.contains("Redirection refusée")
+    }
+}
+
+test "engine: a cut connection is reported and never retried" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let t = drive([answer("200 OK", "", events_of([says("moitié")], false))], true, "", false)?
+        assert t.log.contains("[text:moitié]") && t.log.contains("Connexion interrompue")
+        assert t.requests.len() == 1
+    }
+}
+
+test "engine: interrupt at a permission card, then the next request is still valid" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = events_of(call_chunks(), true)
+        let end = events_of([says("ok"), stops()], true)
+        let t = drive([answer("200 OK", "", ask), answer("200 OK", "", end)], true, "ask", true)?
+        assert t.log.contains("[cancelled][end:c1 false Not run: the user interrupted.]")
+        assert t.log.ends_with("[turn:][text:ok][turn:]")
+        assert t.requests[1].contains("\"tool_call_id\":\"c1\"") && t.requests[1].contains("\"content\":\"again\"")
+    }
+}
+
+test "model list over the network, and an unreachable one is empty" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move seen)
+        let script: Vec<llm.Mock> = [answer("200 OK", "", r#"{"data":[{"id":"x/y","context_window":9}]}"#)]
+        let found: Vec<contract.Model> = []
+        scope {
+            let server = fork { try { serve(listener, script, seen)? } catch { _ => {} } }
+            found = models(.OpenGateway, "http://127.0.0.1:$port/v1/", "")
+            std.tasks.Task.cancel(move server)
+        }
+        assert found.len() == 1 && found[0].id == "x/y" && found[0].context == 9
+        assert models(.OpenGateway, "http://127.0.0.1:1/v1", "").is_empty()
+        assert models(.OpenGateway, "http://example.com/v1", "").is_empty()
+    }
+}
+
+test "engine: a target that changed while waiting is not run" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let ask = events_of(call_chunks(), true)
+        let end = events_of([says("ok"), stops()], true)
+        let t = drive([answer("200 OK", "", ask), answer("200 OK", "", end)], true, "vanish", false)?
+        assert t.log.contains("[ask:shell][end:c1 false Not run: the target changed")
+        assert t.log.ends_with("[turn:]")
+    }
+}
+
+test "engine: interrupt stops a running command and its processes, the model is told" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let command = "$$c = Start-Process -PassThru -WindowStyle Hidden ping.exe '-n 60 127.0.0.1'; Set-Content pid.txt $$c.Id; Set-Content started.txt x; Start-Sleep 60"
+        let call = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"shell\",\"arguments\":${q("{\"command\":${q(command)}}")}}}]},\"finish_reason\":\"tool_calls\"}]}"
+        let end = events_of([says("ok"), stops()], true)
+        let t = drive([answer("200 OK", "", events_of([call], true)), answer("200 OK", "", end)], true, "run", true)?
+        assert t.log.contains("[end:c1 false ") && t.log.contains("Stopped by the user")
+        assert !t.log.contains("[slow stop]") && !t.log.contains("[child alive]")
+        assert t.requests[1].contains("Stopped by the user")
+    }
+}
+
+test "engine: a junction moved between two outside folders during the question is not used" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let call = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":${q(r#"{"path":"link/x.txt","content":"hi"}"#)}}}]},\"finish_reason\":\"tool_calls\"}]}"
+        let end = events_of([says("ok"), stops()], true)
+        let t = drive([answer("200 OK", "", events_of([call], true)), answer("200 OK", "", end)], true, "move", false)?
+        assert !t.log.contains("[no junction]") && !t.log.contains("[not moved]")
+        assert t.log.contains("[ask:write][end:c1 false Not run: the target changed")
+        // Nothing was written in either folder.
+        assert !t.log.contains("[written]")
+    }
+}
+
+/// One answer asking for these calls, as (tool, arguments), with ids c1, c2…
+fn calls_of(calls: Vec<(str, str)>) -> str {
+    let list = ""
+    for i in 0..calls.len() {
+        if i > 0 { list.push(",") }
+        list.push("{\"index\":$i,\"id\":\"c${i + 1}\",\"function\":{\"name\":${q(calls[i].0)},\"arguments\":${q(calls[i].1)}}}")
+    }
+    events_of(["{\"choices\":[{\"delta\":{\"tool_calls\":[$list]},\"finish_reason\":\"tool_calls\"}]}"], true)
+}
+
+fn done_answer() -> llm.Mock { answer("200 OK", "", events_of([says("ok"), stops()], true)) }
+
+fn asks_for(name: str, args: str) -> llm.Mock { answer("200 OK", "", calls_of([(name.clone(), args.clone())])) }
+
+test "engine: Plan refuses a command without asking, and does not run it" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let t = drive([asks_for("shell", r#"{"command":"echo blood"}"#), done_answer()], true, "readonly", false)?
+        assert !t.log.contains("[ask:") && t.log.contains("[end:c1 false Refused: this call is not allowed")
+    }
+}
+
+test "engine: switching to Plan takes back the card and covers the rest of the answer" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let two = calls_of([("shell", r#"{"command":"echo x > ran.txt"}"#), ("write", r#"{"path":"x.txt","content":"hi"}"#)])
+        let t = drive([answer("200 OK", "", two), done_answer()], true, "plan", false)?
+        assert t.log.contains("[ask:shell][cancelled][end:c1 false Refused: this call is not allowed")
+        assert t.log.contains("[end:c2 false Refused: this call is not allowed") && !t.log.contains("[written]")
+    }
+}
+
+test "engine: the card says where it goes, and \"always\" never covers a guarded file" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let env = r#"{"path":".env","content":"K=1"}"#
+        let t = drive([asks_for("write", env), asks_for("write", env), asks_for("read", r#"{"path":"../outside.txt"}"#), asks_for("write", r#"{"path":"new.txt","content":"hi"}"#), done_answer()], true, "env", false)?
+        assert t.log.split("[ask:write]").len() == 4
+        assert t.log.contains("[card:true|") && t.log.contains("\\project\\.env|Fichier protégé")
+        assert t.log.contains("\\outside.txt|La cible est hors du projet.|]")
+        assert t.log.contains("[card:false|") && t.log.contains("\\project\\new.txt|Cette action modifie")
+        assert t.log.contains("+++ b/new.txt\n@@ -0,0 +1,1 @@\n+hi")
+    }
+}
+
+test "engine: \"always\" does not follow a junction that now leads elsewhere" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let write = r#"{"path":"link/x.txt","content":"hi"}"#
+        let t = drive([asks_for("write", write), asks_for("write", write), done_answer(), asks_for("write", write), done_answer()], true, "repoint", true)?
+        assert !t.log.contains("[no junction]") && !t.log.contains("[not moved]")
+        // Asked once, remembered, then asked again for the new place.
+        assert t.log.split("[ask:write]").len() == 3 && t.log.split("[end:").len() == 4
+    }
+}
+
+test "engine: an error sent in the stream never shows the key" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let body = events_of([r#"{"error":{"message":"bad key sk-test"}}"#], false)
+        let t = drive([answer("200 OK", "", body)], true, "", false)?
+        assert t.log.contains("bad key ***") && !t.log.contains("sk-test")
+    }
+}
+
+test "a call nobody approved runs only on Allow" {
+    assert still_allowed(.Allow, false) && still_allowed(.Ask, true)
+    assert !still_allowed(.Ask, false) && !still_allowed(.Deny, true) && !still_allowed(.Deny, false)
+}
+
+test "engine: a new engine never reuses the id of a card" {
+    provide { llm.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let first = drive([asks_for("shell", r#"{"command":"echo blood"}"#), done_answer()], false, "ids", false)?
+        let second = drive([asks_for("shell", r#"{"command":"echo blood"}"#), done_answer()], false, "ids", false)?
+        let id = first.log.split("[id:")[1].split("]")[0].clone()
+        assert id.starts_with("ask-") && second.log.contains("[id:ask-") && !second.log.contains("[id:$id]")
+    }
+}

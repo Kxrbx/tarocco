@@ -1,0 +1,141 @@
+/// The "sand" colour tokens and small drawing helpers.
+namespace blocks
+
+const BODY: f32 = 15.0
+const LINE: f32 = 24.0
+const MONO: f32 = 13.0
+const MONO_LINE: f32 = 20.0
+
+pub struct Pal {
+    bg: ui.Color
+    fg: ui.Color
+    card: ui.Color
+    muted: ui.Color
+    muted_fg: ui.Color
+    border: ui.Color
+    line: ui.Color
+    field: ui.Color
+    hover: ui.Color
+    code_bg: ui.Color
+    accent: ui.Color
+    ok: ui.Color
+    add_text: ui.Color
+    add_bg: ui.Color
+    del_text: ui.Color
+    del_bg: ui.Color
+    plus: ui.Color
+    minus: ui.Color
+    fail: ui.Color
+    warn_text: ui.Color
+    warn_bg: ui.Color
+    warn_border: ui.Color
+    primary: ui.Color
+    primary_fg: ui.Color
+    s_text: ui.Color
+    s_comment: ui.Color
+    s_keyword: ui.Color
+    s_string: ui.Color
+    s_const: ui.Color
+    s_func: ui.Color
+    s_var: ui.Color
+}
+
+fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn pal(dark: bool) -> blocks.Pal {
+    if dark {
+        blocks.Pal {
+            bg: hex(0x0F0F0E), fg: hex(0xFAFAF9), card: hex(0x1A1918), muted: hex(0x282826)
+            muted_fg: hex(0xA1A19E), border: hex(0x30302E), line: hex(0x272626), field: hex(0x1D1D1C)
+            hover: hex(0x242423), code_bg: hex(0x171715), accent: hex(0x51A2FF), ok: hex(0x00BC7D)
+            add_text: hex(0x5EE9B5), add_bg: hex(0x0E2019), del_text: hex(0xFFA2A2), del_bg: hex(0x271212)
+            plus: hex(0x00D492), minus: hex(0xFF6467), fail: hex(0xFF6467), warn_text: hex(0xFEE685)
+            warn_bg: hex(0x1B160D), warn_border: hex(0x6F4708), primary: hex(0xE5E5E4), primary_fg: hex(0x1A1918)
+            s_text: hex(0xF0F6FC), s_comment: hex(0x9198A1), s_keyword: hex(0xFF7B72), s_string: hex(0xA5D6FF)
+            s_const: hex(0x79C0FF), s_func: hex(0xD2A8FF), s_var: hex(0xFFA657)
+        }
+    } else {
+        blocks.Pal {
+            bg: hex(0xFCFCFB), fg: hex(0x0A0A08), card: hex(0xFCFCFB), muted: hex(0xF5F5F2)
+            muted_fg: hex(0x6B6B66), border: hex(0xE4E4E3), line: hex(0xEDEDEC), field: hex(0xF2F2F1)
+            hover: hex(0xEBEBEA), code_bg: hex(0xF7F7F5), accent: hex(0x1D6FE8), ok: hex(0x00875A)
+            add_text: hex(0x007A55), add_bg: hex(0xE3F6EE), del_text: hex(0xC10007), del_bg: hex(0xFCE7E7)
+            plus: hex(0x007A55), minus: hex(0xC10007), fail: hex(0xD50B12), warn_text: hex(0x973C00)
+            warn_bg: hex(0xFCF2E2), warn_border: hex(0xFDD597), primary: hex(0x171714), primary_fg: hex(0xFAFAF8)
+            s_text: hex(0x1F2328), s_comment: hex(0x59636E), s_keyword: hex(0xCF222E), s_string: hex(0x0A3069)
+            s_const: hex(0x0550AE), s_func: hex(0x6639BA), s_var: hex(0x953800)
+        }
+    }
+}
+
+/// Width of the message column for a viewport `vw` wide. The app centres a column of this width.
+pub fn column_width(vw: f32) -> f32 { std.num.min<f32>(704.0, std.num.max<f32>(320.0, vw - 320.0)) }
+
+/// Diff reviews may be wider than the message column.
+pub fn diff_width(vw: f32) -> f32 { std.num.min<f32>(896.0, std.num.max<f32>(320.0, vw - 320.0)) }
+
+const FACE_ITALIC: u8 = 17u8
+const FACE_BOLD_ITALIC: u8 = 18u8
+
+/// Registers the italic faces. An app that opens its own `ui.Window` calls this once;
+/// without it italic text is drawn upright.
+pub fn fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font(FACE_ITALIC, "SegoeUI-Italic", 0u8)
+    let _ = sh.font(FACE_BOLD_ITALIC, "SegoeUI-SemiboldItalic", 0u8)
+}
+
+fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face } }
+
+fn ink<Msg>(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: font(size, face) })
+}
+
+/// One line of text, keyed by `key` under the open container.
+fn say<Msg>(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    let st = ink(mut v, color, size, face)
+    v.text(key, text, st)
+}
+
+fn boxed<Msg>(mut v: ui.View<Msg>, bg: ui.Color, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), radius })
+}
+
+fn framed<Msg>(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), radius, border_w: 1.0, border: .Some(border), clip_children: true })
+}
+
+fn divider<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+fn icon<Msg>(mut v: ui.View<Msg>, key: str, name: str, color: ui.Color, size: f32) {
+    v.system_symbol(key, name, size + 4.0, size, 0u8, ui.IconTint.Color { color })
+}
+
+fn chevron<Msg>(mut v: ui.View<Msg>, key: str, open: bool, color: ui.Color) {
+    icon(mut v, key, if open { "chevron.down" } else { "chevron.right" }, color, 11.0)
+}
+
+enum Kind {
+    Ghost
+    Ink
+    Soft
+    Outline
+}
+
+fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: blocks.Pal, kind: blocks.Kind, move msg: Msg) {
+    let (bg, over, color) = match kind {
+        .Ghost => (ui.Color.clear(), p.hover, p.muted_fg)
+        .Ink => (p.primary, ui.Color.mix_srgb(p.primary, p.bg, 0.15), p.primary_fg)
+        .Soft => (p.add_bg, ui.Color.mix_srgb(p.add_bg, p.ok, 0.2), p.add_text)
+        .Outline => (p.card, p.hover, p.fg)
+    }
+    let line = if kind is .Outline { p.border } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(color)
+        radius: 8.0, border_w: 1.0, border: .Some(line), pad: ui.Insets.xy(12.0, 5.0)
+        font: font(12.5, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, label, st, move msg)
+}

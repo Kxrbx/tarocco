@@ -1,0 +1,121 @@
+// Sample data and a fake engine for `app.demo`: screenshots and manual checks without an account.
+namespace app
+
+fn said(role: contract.Role, text: str) -> contract.Message { contract.Message { role, parts: [.Text(text.clone())] } }
+
+fn sample(id: str, title: str, cwd: str, updated: i64, move messages: Vec<contract.Message>) -> tools.Thread {
+    tools.Thread {
+        id: id.clone(), title: title.clone(), cwd: cwd.clone(), provider: .Claude, model: "sonnet", session: ""
+        archived: false, updated, messages, mode: .Manual
+    }
+}
+
+pub fn demo_models() -> Vec<contract.Model> {
+    [
+        contract.Model { id: "kimi-k3", name: "Kimi K3", provider: .OpenCodeGo, context: 256000 },
+        contract.Model { id: "glm-5.4", name: "GLM 5.4", provider: .OpenCodeGo, context: 200000 },
+    ]
+}
+
+pub fn demo_diff(cwd: str) -> str {
+    if !cwd.contains("meteo") { return "" }
+    r#"diff --git a/src/meteo.ts b/src/meteo.ts
+--- a/src/meteo.ts
++++ b/src/meteo.ts
+@@ -1,5 +1,9 @@
+-export async function prevision(ville: string) {
+-  const res = await fetch(url(ville))
++const cache = new Map<string, Prevision>()
++
++export async function prevision(ville: string) {
++  const connu = cache.get(ville)
++  if (connu) return connu
++  const res = await fetch(url(ville), { signal: AbortSignal.timeout(5000) })
+   return res.json()
+ }
+"#
+}
+
+pub fn demo_state() -> app.State {
+    let meteo = "C:\\Projets\\meteo-app"
+    let site = "C:\\Projets\\site-vitrine"
+    let settings = tools.Settings {
+        provider: .Claude, model: "sonnet", mode: .Manual, theme: "system"
+        gateway_url: "https://apis.opengateway.ai/v1", projects: [meteo.clone(), site.clone()], trusted: [meteo.clone()]
+    }
+    let s = app.State.new(settings)
+    s.demo = true
+    let answer = contract.Message { role: .Assistant, parts: [
+        .Reasoning("Le temps de chargement vient des appels répétés pour la même ville."),
+        .Text("Je regarde d'abord comment la prévision est récupérée."),
+        .Tool(contract.ToolCall { id: "c1", name: "read", input: r#"{"path":"src/meteo.ts"}"#, state: .Done, output: "export async function prevision(ville: string) { … }", diff: "" }),
+        .Tool(contract.ToolCall { id: "c2", name: "edit", input: r#"{"path":"src/meteo.ts","old_string":"const res = await fetch(url(ville))","new_string":"const res = await fetch(url(ville), { signal: AbortSignal.timeout(5000) })"}"#, state: .Done, output: "1 fichier modifié", diff: app.demo_diff(meteo) }),
+        .Text("J'ai ajouté un cache par ville et un délai maximal de 5 secondes. La deuxième consultation d'une même ville ne fait plus d'appel réseau.\n\nVoulez-vous que j'ajoute aussi une expiration au bout de 10 minutes ?\n\n```ts\nconst DUREE = 10 * 60_000\n```"),
+    ] }
+    s.threads.push(sample("demo-1", "Accélérer le chargement des prévisions", meteo, 300, [
+        said(.User, "L'écran des prévisions met 3 secondes à s'afficher. Tu peux voir pourquoi ?"), move answer,
+    ]))
+    s.threads.push(sample("demo-2", "Ajouter le mode hors ligne", meteo, 200, [
+        said(.User, "Garde la dernière prévision quand il n'y a plus de réseau."),
+    ]))
+    s.threads.push(sample("demo-3", "Corriger le menu sur mobile", site, 100, [
+        said(.User, "Le menu dépasse de l'écran sur téléphone."),
+        said(.Assistant, "La largeur était fixée à 420 px. Je l'ai remplacée par `min(420px, 100vw)`."),
+    ]))
+    s.asks.push(app.Pending { thread: "demo-2", request: "r1", tool_id: "c9", tool: "shell", input: r#"{"command":"npm install idb-keyval"}"#, reason: "Commande shell" })
+    s.current = "demo-1"
+    s.usage.insert("demo-1", 18652)
+    s.diff = app.demo_diff(meteo)
+    s
+}
+
+fn interrupted(cmds: std.sync.Channel<contract.Command>) -> Option<bool> {
+    while true {
+        let got = cmds.try_recv()
+        let .Ok(c) = move got else { break }
+        if c is .Interrupt { return .Some(false) }
+        if c is .Shutdown { return .Some(true) }
+    }
+    .None
+}
+
+/// Streams a canned answer. A message containing "commande" asks for a permission first.
+pub fn demo_engine(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.tasks.Tasks } {
+    while true {
+        let next = try cmds.recv()
+        let .Ok(command) = move next else { return }
+        let text = match command {
+            .Send(t) => t.clone()
+            .Shutdown => return
+            _ => continue
+        }
+        if text.contains("commande") {
+            let _ = events.send(.ToolStart(contract.ToolCall { id: "d1", name: "shell", input: r#"{"command":"npm test"}"#, state: .Running, output: "", diff: "" }))
+            let _ = events.send(.Ask { request: "ask-demo", tool_id: "d1", tool: "shell", input: r#"{"command":"npm test"}"#, reason: "Commande shell", target: "", outside: false, diff: "" })
+            let answer = try cmds.recv()
+            let .Ok(a) = move answer else { return }
+            if a is .Shutdown { return }
+            let ok = match a {
+                .Answer { allow, .. } => allow
+                _ => false
+            }
+            let _ = events.send(.ToolEnd { id: "d1", ok, output: if ok { "12 tests réussis" } else { "Refusé" }, diff: "" })
+        }
+        let _ = events.send(.Reasoning("Je prépare une réponse d'exemple."))
+        let stopped = false
+        for word in "Voici une réponse d'exemple, affichée mot à mot pour vérifier le suivi du fil. ".repeat(6).split(" ") {
+            if interrupted(cmds) is .Some(quit) {
+                if quit { return }
+                stopped = true
+                break
+            }
+            try { std.tasks.sleep(std.time.millis(25))? } catch { _ => {} }
+            let chunk = word.clone()
+            chunk.push(" ")
+            let _ = events.send(.Text(chunk))
+        }
+        let _ = events.send(.Usage { input: 19240, output: 412, cost_usd: 0.0 })
+        let _ = events.send(.TurnEnd { error: "" })
+        let _ = stopped
+    }
+}

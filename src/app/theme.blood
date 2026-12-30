@@ -1,0 +1,54 @@
+// The warm "sand" theme, after assistant-ui's.
+namespace app
+
+@derive(Copy)
+pub struct Tokens {
+    dark: bool
+    bg: ui.Color
+    fg: ui.Color
+    popover: ui.Color
+    sidebar: ui.Color
+    primary: ui.Color
+    primary_fg: ui.Color
+    muted: ui.Color
+    muted_fg: ui.Color
+    destructive: ui.Color
+    border: ui.Color
+    hairline: ui.Color
+    ring: ui.Color
+    composer: ui.Color
+    focus: ui.Color
+    hover: ui.Color
+    field: ui.Color
+    selection: ui.Color
+    blue: ui.Color
+    add: ui.Color
+    del: ui.Color
+    warn_fg: ui.Color
+    warn_bg: ui.Color
+    warn_border: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn tokens(dark: bool) -> app.Tokens {
+    if dark {
+        app.Tokens {
+            dark: true, bg: rgb(0x0F0F0E), fg: rgb(0xFAFAF9), popover: rgb(0x1A1918), sidebar: rgb(0x1A1918)
+            primary: rgb(0xE5E5E4), primary_fg: rgb(0x1A1918), muted: rgb(0x282826), muted_fg: rgb(0xA1A19E)
+            destructive: rgb(0xFF6467), border: rgb(0x30302E), hairline: rgb(0x272626), ring: rgb(0x737371)
+            composer: rgb(0x161615), focus: rgb(0x4A4A49), hover: rgb(0x282826), field: rgb(0x242423)
+            selection: rgb(0x24456E), blue: rgb(0x51A2FF), add: rgb(0x00D492), del: rgb(0xFF6467)
+            warn_fg: rgb(0xFEE685), warn_bg: rgb(0x1B160D), warn_border: rgb(0x6F4708)
+        }
+    } else {
+        app.Tokens {
+            dark: false, bg: rgb(0xFCFCFB), fg: rgb(0x0A0A08), popover: rgb(0xFCFCFB), sidebar: rgb(0xF8F8F6)
+            primary: rgb(0x171714), primary_fg: rgb(0xFAFAF8), muted: rgb(0xF0F0ED), muted_fg: rgb(0x74746F)
+            destructive: rgb(0xE7000B), border: rgb(0xE4E4E3), hairline: rgb(0xEDEDEC), ring: rgb(0xA1A19D)
+            composer: rgb(0xFAFAF8), focus: rgb(0xC0C0BE), hover: rgb(0xF0F0ED), field: rgb(0xF2F2F1)
+            selection: rgb(0xCFE0FF), blue: rgb(0x2B7FFF), add: rgb(0x009966), del: rgb(0xE7000B)
+            warn_fg: rgb(0x973C00), warn_bg: rgb(0xFCF2E2), warn_border: rgb(0xFDD597)
+        }
+    }
+}

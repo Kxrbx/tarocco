@@ -1,0 +1,252 @@
+/// Code areas: sanitising, highlighting (pkg/syntax), monospace wrapping and painting.
+namespace blocks
+
+pub struct Piece {
+    col: u64
+    len: u64
+    text: str
+    tone: syntax.Tone
+}
+
+priv fn hidden_char(c: u32) -> bool {
+    (c < 32 && c != 10 && c != 9) || (c >= 127 && c < 160) || c == 0xAD || c == 0x061C || c == 0x180E || c == 0x200B
+        || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF)
+}
+
+/// Blanks and joiners that read as nothing or as a plain space. Normal in prose and emoji, so
+/// only marked in what the permission card asks to run.
+priv fn disguised(c: u32) -> bool {
+    c == 0x200C || c == 0x200D || c == 0x034F || c == 0x115F || c == 0x1160 || c == 0x3164 || c == 0xFFA0 || c == 0x2800
+        || (c >= 0x180B && c <= 0x180F) || (c >= 0xFE00 && c <= 0xFE0F)
+        || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn marked(s: str, strict: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len() {
+        let (c, n) = char_at(s, at)
+        if hidden_char(c) || (strict && disguised(c)) {
+            out.push_str("⟨U+")
+            let digits: u32 = if c > 0xFFFFF { 6 } else if c > 0xFFFF { 5 } else { 4 }
+            for shift in 0..digits {
+                let nib = (c >> (4u32 * (digits - 1u32 - shift))) & 15u32
+                out.push_byte((if nib < 10 { 48u32 + nib } else { 55u32 + nib }).to_u8())
+            }
+            out.push_str("⟩")
+        } else {
+            out.push_str(s[at..at + n])
+        }
+        at += n
+    }
+    out.to_str() ?? ""
+}
+
+/// Makes control and bidirectional characters visible, so shown code is the code that runs.
+pub fn visible(s: str) -> str { marked(s, false) }
+
+/// `visible` for what is about to run: look-alike blanks and joiners are marked too.
+pub fn visible_strict(s: str) -> str { marked(s.replace("\r\n", "\n"), true) }
+
+/// Drops ANSI escape sequences from terminal output, and the CR of each CRLF. A CR on its own
+/// stays, for `visible` to show: a shell may read it as the end of a command.
+pub fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == 27u8 {
+            // Only what belongs to the sequence goes: never a line break or part of a character.
+            i += 1
+            if i < b.len && b[i] == '[' {
+                i += 1
+                while i < b.len && b[i] >= 0x20u8 && b[i] <= 0x3Fu8 { i += 1 }
+                if i < b.len && b[i] >= 0x40u8 && b[i] <= 0x7Eu8 { i += 1 }
+            } else if i < b.len && b[i] == ']' {
+                while i < b.len && b[i] != 7u8 && b[i] != 10u8 && b[i] != 27u8 { i += 1 }
+                if i < b.len && b[i] == 7u8 { i += 1 }
+            } else if i < b.len && b[i] >= 0x20u8 && b[i] <= 0x7Eu8 {
+                i += 1
+            }
+            continue
+        }
+        if !(c == '\r' && i + 1 < b.len && b[i + 1] == '\n') { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Splits `line` into monospace rows of at most `cols` columns, keeping the tone of each piece.
+/// shortcut: one column per character; measure wide (CJK, emoji) glyphs if users need them aligned.
+pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, mut rows: Vec<Vec<blocks.Piece>>) {
+    let row: Vec<blocks.Piece> = []
+    let col: u64 = 0
+    let width = std.num.max<u64>(cols, 1)
+    for s in spans {
+        let start = s.start
+        let at = s.start
+        let len: u64 = 0
+        let end = std.num.min<u64>(s.end, line.len())
+        while at < end {
+            if col + len == width {
+                if len > 0 { row.push(blocks.Piece { col, len, text: line[start..at].clone(), tone: s.tone }) }
+                rows.push(move row)
+                row = []
+                col = 0
+                len = 0
+                start = at
+            }
+            at += char_at(line, at).1
+            len += 1
+        }
+        if len > 0 {
+            row.push(blocks.Piece { col, len, text: line[start..at].clone(), tone: s.tone })
+            col += len
+        }
+    }
+    rows.push(move row)
+}
+
+/// Highlighted and wrapped rows of `code`, at most `cap` source lines. Returns the hidden count.
+pub fn code_rows(code: str, lang: str, cols: u64, cap: u64) -> (Vec<Vec<blocks.Piece>>, u64) {
+    let rows: Vec<Vec<blocks.Piece>> = []
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let lines = code.replace("\r\n", "\n").split("\n")
+    let shown = std.num.min<u64>(lines.len(), cap)
+    for i in 0..shown {
+        let line = visible(lines[i].replace("\t", "    "))
+        syntax.lex_line(mut lexer, line, mut spans)
+        mono_rows(line, spans, cols, mut rows)
+    }
+    (move rows, lines.len() - shown)
+}
+
+fn tone_color(p: blocks.Pal, t: syntax.Tone) -> ui.Color {
+    match t {
+        .Comment => p.s_comment
+        .Keyword => p.s_keyword
+        .StringLit => p.s_string
+        .Number | .Constant => p.s_const
+        .Function => p.s_func
+        .Type | .Variable | .Parameter => p.s_var
+        .Property => p.s_const
+        .Addition => p.add_text
+        .Deletion => p.del_text
+        _ => p.s_text
+    }
+}
+
+fn mono_advance<Msg>(mut v: ui.View<Msg>, size: f32) -> f32 {
+    v.measure_text("0000000000", font(size, ui.FACE_MONO)) / 10.0
+}
+
+fn columns(width: f32, adv: f32) -> u64 {
+    if !(adv > 0.0) || !(width > adv * 8.0) { return 8 }
+    (width / adv).to_u64()
+}
+
+/// Paints one run at a fixed point of the open container. No node, so long code stays cheap.
+fn mark<Msg>(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, color: ui.Color, f: ui.Font) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: y + (h - f.size_pt * 1.35) / 2.0, w, h: f.size_pt * 1.5 }, color, font: f })
+}
+
+fn fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: color })
+}
+
+/// Must run before the open container gets children. `tint` overrides the highlight colours.
+fn paint_rows<Msg>(mut v: ui.View<Msg>, p: blocks.Pal, rows: Vec<Vec<blocks.Piece>>, x: f32, y: f32, adv: f32, size: f32, tint: Option<ui.Color>) {
+    for r in 0..rows.len() {
+        let at_y = y + r.to_f32() * MONO_LINE
+        for piece in rows[r] {
+            if piece.tone is .Space { continue }
+            let color = tint ?? tone_color(p, piece.tone)
+            mark(mut v, piece.text, x + piece.col.to_f32() * adv, at_y, piece.len.to_f32() * adv + 24.0, MONO_LINE, color, font(size, ui.FACE_MONO))
+        }
+    }
+}
+
+/// A framed code block with a language header and a copy button.
+fn code_block(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, lang: str, code: str, width: f32) {
+    let adv = mono_advance(mut v, MONO)
+    let (rows, hidden) = code_rows(code, lang, columns(width - 30.0, adv), 400)
+    let frame = framed(mut v, p.code_bg, p.border, 12.0)
+    v.col_ix(ix, ui.Box { style: frame }) { mut v =>
+        let head = boxed(mut v, ui.Color.mix_srgb(p.code_bg, p.muted, 0.8), 0.0)
+        v.row("h", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 6.0 }, style: head }) { mut v =>
+            say(mut v, "l", if lang.is_empty() { "texte" } else { lang }, p.muted_fg, 12.0, ui.FACE_MEDIUM)
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(code.clone()))
+        }
+        v.col("b", ui.Box { h: .Fixed { pt: rows.len().to_f32() * MONO_LINE + 20.0 } }) { mut v =>
+            v.describe_label(code)
+            paint_rows(mut v, p, rows, 14.0, 10.0, adv, MONO, .None)
+        }
+        if hidden > 0 {
+            v.row("n", ui.Box { pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+                say(mut v, "t", "… $hidden lignes masquées : « Copier » donne le bloc complet", p.muted_fg, 12.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+/// A borderless "field" block of verbatim text: commands, inputs, output.
+fn plain_area(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: str, text: str, width: f32, tint: ui.Color, copy: bool) {
+    plain_area_copy(mut v, key, p, title, text, if copy { text } else { "" }, width, tint)
+}
+
+/// `plain_area` whose "Copier" button gives `full` (no button when it is empty).
+fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: str, text: str, full: str, width: f32, tint: ui.Color) {
+    let adv = mono_advance(mut v, 12.0)
+    let rows: Vec<Vec<blocks.Piece>> = []
+    let seen = visible(text.replace("\r\n", "\n"))
+    for line in seen.split("\n") {
+        let clean = line.replace("\t", "    ")
+        let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: clean.len(), tone: .Plain }]
+        mono_rows(clean, spans, columns(width - 28.0, adv), mut rows)
+    }
+    let bg = boxed(mut v, p.field, 12.0)
+    let top: f32 = if title.is_empty() { 10.0 } else { 28.0 }
+    v.col(key, ui.Box { style: bg, h: .Fixed { pt: rows.len().to_f32() * MONO_LINE + top + 10.0 } }) { mut v =>
+        v.describe_label(seen)
+        if !title.is_empty() { mark(mut v, title, 14.0, 6.0, width - 28.0, 20.0, p.muted_fg, font(11.0, ui.FACE_MEDIUM)) }
+        paint_rows(mut v, p, rows, 14.0, top, adv, 12.0, .Some(tint))
+        if !full.is_empty() {
+            v.row("cp", ui.Box { h: .Fixed { pt: 28.0 }, justify: .End, align: .Center, pad: ui.Insets { right: 6.0 } }) { mut v =>
+                button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(full.clone()))
+            }
+        }
+    }
+}
+
+/// Keeps the first `head` and last `tail` lines. Returns `(before, hidden, after)`.
+pub fn cap_output(text: str, head: u64, tail: u64) -> (str, u64, str) {
+    let lines = text.split("\n")
+    let clip: Vec<str> = []
+    for line in lines {
+        if line.len() > 600 {
+            let short = line[0..line.floor_char_boundary(600)].clone()
+            short.push(" … (ligne tronquée)")
+            clip.push(move short)
+        } else {
+            clip.push(line.clone())
+        }
+    }
+    let n = clip.len()
+    if n <= head + tail { return (std.text.join(clip, "\n"), 0, "") }
+    let first: Vec<str> = [clip[i].clone() for i in 0..head]
+    let last: Vec<str> = [clip[i].clone() for i in (n - tail)..n]
+    (std.text.join(first, "\n"), n - head - tail, std.text.join(last, "\n"))
+}
+
+/// Code point and byte length of the character at byte `at`.
+fn char_at(s: str, at: u64) -> (u32, u64) {
+    let b = s.byte(at).to_u32()
+    let n: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    let c = if n == 1 { b } else { b & (0x7Fu32 >> n.to_u32()) }
+    for i in 1..n { c = (c << 6u32) | (s.byte(at + i).to_u32() & 0x3Fu32) }
+    (c, n)
+}

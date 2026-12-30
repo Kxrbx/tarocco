@@ -1,0 +1,130 @@
+/// Public drawing API of `blocks`. Signatures are frozen.
+namespace blocks
+
+pub struct Ctx {
+    dark: bool
+    /// Ids of the expanded folds.
+    open: Vec<str>
+    /// A turn is running: the last assistant message is still growing.
+    streaming: bool
+}
+
+/// One permission request, as `contract.Event.Ask` delivers it.
+pub struct Ask {
+    request: str
+    /// Tool name, which decides the keys of `input` that are shown.
+    tool: str
+    input: str
+    /// Untrusted: may be written by the agent.
+    reason: str
+    /// Real resolved path, "" when there is none.
+    target: str
+    outside: bool
+    /// What would change on disk, as a unified diff, else "".
+    diff: str
+}
+
+priv fn mix(h: u64, s: str) -> u64 {
+    let n = std.hash.fnv1a_from(h, s)
+    std.hash.mix64(n ^ s.len())
+}
+
+/// Hash of the open folds that belong to `id`.
+priv fn open_rev(c: blocks.Ctx, id: str, seed: u64) -> u64 {
+    let h = seed
+    let prefix = "$id/"
+    for o in c.open {
+        if o.starts_with(prefix) { h = mix(h, o) }
+    }
+    h
+}
+
+/// Changes whenever anything drawn for this message changes.
+pub fn message_rev(c: blocks.Ctx, id: str, m: contract.Message) -> u64 {
+    let h: u64 = std.hash.FNV_BASIS
+    h = mix(h, id)
+    h = std.hash.mix64(h ^ (if c.dark { 2 } else { 4 }) ^ (if c.streaming { 8 } else { 16 }) ^ (if m.role is .User { 32 } else { 64 }))
+    for part in m.parts {
+        match part {
+            .Text(t) => h = mix(h ^ 1, t)
+            .Reasoning(t) => h = mix(h ^ 2, t)
+            .Tool(call) => {
+                h = mix(h ^ 3, call.id)
+                h = mix(h, call.name)
+                h = mix(h, call.input)
+                h = mix(h, call.output)
+                h = mix(h, call.diff)
+                h = std.hash.mix64(h ^ (match call.state { .Running => 1, .Waiting => 2, .Done => 3, .Failed => 4 }))
+            }
+        }
+    }
+    open_rev(c, id, h)
+}
+
+/// The text parts of a message, as written: what "Copier" gives.
+pub fn message_text(m: contract.Message) -> str {
+    let text = ""
+    for part in m.parts {
+        if part is .Text(t) {
+            if !text.is_empty() { text.push("\n\n") }
+            text.push(t)
+        }
+    }
+    text
+}
+
+priv fn copy_row(mut v: ui.View<blocks.Msg>, p: blocks.Pal, justify: ui.Justify, move text: str) {
+    if text.is_empty() { return }
+    v.row("copy", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify }) { mut v =>
+        button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(text))
+    }
+}
+
+priv fn user_bubble(mut v: ui.View<blocks.Msg>, p: blocks.Pal, m: contract.Message, width: f32) {
+    let text = message_text(m)
+    let bubble = boxed(mut v, p.muted, 16.0)
+    let st = v.style(ui.Style { color: .Some(p.fg), font: ui.Font { size_pt: BODY, line_height: LINE } })
+    v.row("u", ui.Box { justify: .End }) { mut v =>
+        v.col("b", ui.Box { w: .Hug, max_w: width - 72.0, pad: ui.Insets.xy(16.0, 10.0), style: bubble }) { mut v =>
+            v.text("t", text, st)
+        }
+    }
+}
+
+pub fn message(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, m: contract.Message) {
+    let width = column_width(v.width())
+    let rev = message_rev(c, id, m)
+    v.col_rev(id, rev, ui.Box { max_w: width, gap: 6.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        let p = pal(c.dark)
+        match m.role {
+            .User => {
+                user_bubble(mut v, p, m, width)
+                copy_row(mut v, p, .End, message_text(m))
+            }
+            .Assistant => {
+                assistant(c, mut v, p, id, m.parts, width)
+                // A growing answer is not offered yet.
+                if !c.streaming { copy_row(mut v, p, .Start, message_text(m)) }
+            }
+        }
+    }
+}
+
+pub fn permission(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ask: blocks.Ask) {
+    let p = pal(c.dark)
+    let width = column_width(v.width())
+    let frame = framed(mut v, p.card, p.border, 20.0)
+    v.col(ask.request, ui.Box { max_w: width, gap: 12.0, pad: ui.Insets.all(17.0), style: frame }) { mut v =>
+        card(c, mut v, p, ask, width)
+    }
+}
+
+/// `diff` is a unified diff that may cover several files.
+pub fn diff_review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, diff: str) {
+    let width = diff_width(v.width())
+    let h = open_rev(c, id, mix(std.hash.FNV_BASIS, diff))
+    let rev = std.hash.mix64(h ^ (if c.dark { 2 } else { 4 }))
+    v.col_rev(id, rev, ui.Box { max_w: width, gap: 12.0 }) { mut v =>
+        review(c, mut v, pal(c.dark), id, diff, width)
+    }
+}

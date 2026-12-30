@@ -1,0 +1,406 @@
+/// Tool calls, reasoning and the folded work of a finished turn.
+namespace blocks
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Command
+    Write
+    Edit
+    Read
+    Search
+    List
+    Web
+    Todo
+    Other
+}
+
+pub fn act(name: str) -> blocks.Act {
+    let n = std.text.ascii_lower_str(name)
+    if n.contains("todo") { return .Todo }
+    if n.contains("bash") || n.contains("shell") || n.contains("command") || n.contains("exec") || n.contains("powershell") || n == "run" { return .Command }
+    if n.contains("edit") || n.contains("patch") || n.contains("replace") { return .Edit }
+    if n.contains("write") || n.contains("create") { return .Write }
+    if n.contains("web") || n.contains("fetch") { return .Web }
+    if n.contains("grep") || n.contains("search") || n.contains("glob") || n.contains("find") { return .Search }
+    if n.contains("list") || n == "ls" { return .List }
+    if n.contains("read") || n.contains("view") { return .Read }
+    .Other
+}
+
+/// The fields of a tool input a person needs to see. `extra` means the raw JSON holds something
+/// else (or could not be read), so it must be shown verbatim as well.
+pub struct ToolInput {
+    command: str = ""
+    path: str = ""
+    pattern: str = ""
+    old: str = ""
+    new: str = ""
+    content: str = ""
+    patch: str = ""
+    /// The other keys the tool reads, as "key : value" lines.
+    options: str = ""
+    extra: bool = false
+}
+
+@derive(Copy)
+priv enum Field { Command, Path, Pattern, Old, New, Content, Patch, Option, Unknown }
+
+/// What `tool` itself does with `key`. Exact names: the HTTP tools of `tools.spec`, then Claude
+/// Code's. A key the tool does not read is never shown in place of one it does.
+priv fn field_of(tool: str, key: str) -> blocks.Field {
+    match tool {
+        "read" => match key { "path" => .Path, "offset" | "limit" => .Option, _ => .Unknown }
+        "list" | "LS" => match key { "path" => .Path, _ => .Unknown }
+        "glob" | "Glob" => match key { "pattern" => .Pattern, "path" => .Path, _ => .Unknown }
+        "grep" => match key { "pattern" => .Pattern, "path" => .Path, "glob" => .Option, _ => .Unknown }
+        "Grep" => match key {
+            "pattern" => .Pattern
+            "path" => .Path
+            "glob" | "type" | "output_mode" | "-i" | "-n" | "-o" | "-A" | "-B" | "-C" | "context" | "head_limit" | "offset" | "multiline" => .Option
+            _ => .Unknown
+        }
+        "write" => match key { "path" => .Path, "content" => .Content, _ => .Unknown }
+        "Write" => match key { "file_path" => .Path, "content" => .Content, _ => .Unknown }
+        "edit" => match key { "path" => .Path, "old_string" => .Old, "new_string" => .New, _ => .Unknown }
+        // `edits` is a list: not read here, so the raw parameters show it in full.
+        "MultiEdit" => match key { "file_path" => .Path, _ => .Unknown }
+        "Edit" => match key { "file_path" => .Path, "old_string" => .Old, "new_string" => .New, "replace_all" => .Option, _ => .Unknown }
+        "NotebookEdit" => match key { "notebook_path" => .Path, "new_source" => .Content, "cell_id" | "cell_type" | "edit_mode" => .Option, _ => .Unknown }
+        "shell" => match key { "command" => .Command, "shell" | "timeout_ms" => .Option, _ => .Unknown }
+        "Bash" | "PowerShell" => match key { "command" => .Command, "timeout" | "run_in_background" | "dangerouslyDisableSandbox" => .Option, _ => .Unknown }
+        "Read" => match key { "file_path" => .Path, "offset" | "limit" | "pages" => .Option, _ => .Unknown }
+        "WebFetch" => match key { "url" => .Pattern, "prompt" => .Option, _ => .Unknown }
+        "WebSearch" => match key { "query" => .Pattern, _ => .Unknown }
+        _ => .Unknown
+    }
+}
+
+pub fn tool_input(tool: str, json: str) -> blocks.ToolInput {
+    let got = blocks.ToolInput {}
+    let value = try { std.json.Value.parse(json)? } catch { _ => .Null }
+    let .Object { keys, values } = value else {
+        got.extra = !json.trim().is_empty()
+        return got
+    }
+    let seen: Vec<str> = []
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+        let key = keys[i].clone()
+        // Two equal keys: what the tool reads may not be what we would show.
+        if seen.contains(key) { got.extra = true }
+        seen.push(key.clone())
+        let kind = field_of(tool, key)
+        if kind is .Option && !values[i].is_array() && !values[i].is_object() {
+            let shown = values[i].as_str() ?? std.json.Value.encode(values[i])
+            if !got.options.is_empty() { got.options.push("\n") }
+            got.options.push("$key : $shown")
+            continue
+        }
+        let .Some(text) = values[i].as_str() else {
+            got.extra = true
+            continue
+        }
+        match kind {
+            .Command => got.command = text
+            .Path => got.path = text
+            .Pattern => got.pattern = text
+            .Old => got.old = text
+            .New => got.new = text
+            .Content => got.content = text
+            .Patch => got.patch = text
+            .Option | .Unknown => got.extra = true
+        }
+    }
+    got
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let n = parts.len()
+    loop (i: u64 = n) {
+        if i == 0 { break path.clone() }
+        if !parts[i - 1].is_empty() { break parts[i - 1].clone() }
+        continue(i - 1)
+    }
+}
+
+/// The first line of `s`, cut to `max` characters.
+pub fn one_line(s: str, max: u64) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < trimmed.len() {
+        let (c, len) = char_at(trimmed, at)
+        if c == 10 || n + 1 >= std.num.max<u64>(max, 2) && at + len < trimmed.len() {
+            out.push_str("…")
+            break
+        }
+        out.push_str(trimmed[at..at + len])
+        at += len
+        n += 1
+    }
+    visible(out.to_str() ?? "")
+}
+
+fn target(call: contract.ToolCall, input: blocks.ToolInput) -> str {
+    if !input.command.is_empty() { return input.command.clone() }
+    if !input.pattern.is_empty() && !input.path.is_empty() { return "${input.pattern} dans ${input.path}" }
+    if !input.path.is_empty() { return input.path.clone() }
+    if !input.pattern.is_empty() { return input.pattern.clone() }
+    ""
+}
+
+pub fn verb(name: str, state: contract.ToolState) -> str {
+    let (now, done, want, noun) = match act(name) {
+        .Command => ("Exécute", "Exécuté", "exécuter", "exécution")
+        .Write => ("Écrit", "Écrit", "écrire", "écriture")
+        .Edit => ("Modifie", "Modifié", "modifier", "modification")
+        .Read => ("Lit", "Lu", "lire", "lecture")
+        .Search => ("Cherche", "Cherché", "chercher", "recherche")
+        .List => ("Explore", "Exploré", "explorer", "exploration")
+        .Web => ("Consulte", "Consulté", "consulter", "consultation")
+        .Todo => ("Planifie", "Plan mis à jour", "planifier", "planification")
+        .Other => ("Utilise ${visible(name)}", "Utilisé ${visible(name)}", "utiliser ${visible(name)}", visible(name))
+    }
+    match state {
+        .Running => now
+        .Waiting => "Veut $want"
+        .Done => done
+        .Failed => "Échec : $noun"
+    }
+}
+
+/// Added and removed line counts of a unified diff.
+pub fn diff_counts(diff_text: str) -> (u64, u64) {
+    let add: u64 = 0
+    let del: u64 = 0
+    for f in parse_patch(diff_text) {
+        add += f.add
+        del += f.del
+    }
+    (add, del)
+}
+
+fn short_list(names: Vec<str>) -> str {
+    let n = names.len()
+    let shown: Vec<str> = [names[i].clone() for i in 0..std.num.min<u64>(n, 2)]
+    let out = std.text.join(shown, ", ")
+    if n > 2 {
+        let more = n - 2
+        out.push(" +$more")
+    }
+    out
+}
+
+/// "3 outils · lu a.rs, b.rs · modifié c.rs · exécuté cargo test"
+pub fn work_summary(parts: Vec<contract.Part>) -> str {
+    let read: Vec<str> = []
+    let changed: Vec<str> = []
+    let ran: Vec<str> = []
+    let count: u64 = 0
+    for part in parts {
+        let .Tool(call) = part else { continue }
+        count += 1
+        // A refused or failed call changed, read and ran nothing.
+        if !(call.state is .Done) { continue }
+        let input = tool_input(call.name, call.input)
+        match act(call.name) {
+            .Read => {
+                let name = base_name(input.path)
+                if !name.is_empty() && !read.contains(name) { read.push(move name) }
+            }
+            .Edit | .Write => {
+                let name = base_name(input.path)
+                if !name.is_empty() && !changed.contains(name) { changed.push(move name) }
+            }
+            .Command => ran.push(one_line(input.command, 28))
+            _ => {}
+        }
+    }
+    let out = if count == 1 { "1 outil" } else { "$count outils" }
+    if read.len() > 0 { out.push(" · lu ${short_list(read)}") }
+    if changed.len() > 0 { out.push(" · modifié ${short_list(changed)}") }
+    if ran.len() > 0 { out.push(" · exécuté ${short_list(ran)}") }
+    out
+}
+
+fn is_text(p: contract.Part) -> bool { p is .Text(_) }
+
+/// Which part indexes fold under the summary of a finished turn, and which stay visible.
+/// The last answer is never folded.
+pub fn split_turn(parts: Vec<contract.Part>) -> (Vec<u64>, Vec<u64>) {
+    let n = parts.len()
+    let has_tool = false
+    for p in parts { if p is .Tool(_) { has_tool = true } }
+    if !has_tool { return ([], [i for i in 0..n]) }
+    let from = n
+    while from > 0 && is_text(parts[from - 1]) { from -= 1 }
+    if from == n {
+        let j = n
+        while j > 0 && !is_text(parts[j - 1]) { j -= 1 }
+        let work: Vec<u64> = []
+        let answer: Vec<u64> = []
+        for i in 0..n {
+            if j > 0 && i == j - 1 { answer.push(i) } else { work.push(i) }
+        }
+        return (move work, move answer)
+    }
+    ([i for i in 0..from], [i for i in from..n])
+}
+
+/// Reasoning is open while it is being written and closed once finished; a click flips either.
+pub fn reasoning_open(open: Vec<str>, id: str, live: bool) -> (bool, str) {
+    if live {
+        let key = "$id/live"
+        (!open.contains(key), key)
+    } else {
+        (open.contains(id), id.clone())
+    }
+}
+
+/// A clickable fold header: chevron, label.
+fn fold_row<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, open: bool, label: str, color: ui.Color, extra: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover) })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        chevron(mut v, "c", open, p.muted_fg)
+        say(mut v, "l", label, color, 13.5, ui.FACE_REGULAR)
+        if !extra.is_empty() { say(mut v, "x", extra, p.fail, 12.0, ui.FACE_MEDIUM) }
+    }
+}
+
+fn reasoning(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, id: str, text: str, live: bool, width: f32) {
+    let (open, key) = reasoning_open(c.open, id, live)
+    let label = if live { "Réflexion en cours…" } else { "Raisonnement" }
+    fold_row(mut v, ix * 2, p, open, label, if live { p.accent } else { p.muted_fg }, "", .ToggleFold(key))
+    if open {
+        v.col_ix(ix * 2 + 1, ui.Box { pad: ui.Insets { left: 26.0, top: 2.0, bottom: 4.0 } }) { mut v =>
+            let st = v.style(ui.Style { color: .Some(p.muted_fg), font: ui.Font { size_pt: 14.0, line_height: 22.0 } })
+            v.text("t", visible(text.trim().replace("\r\n", "\n")), st)
+        }
+    }
+}
+
+priv fn tool_result(call: contract.ToolCall) -> str {
+    match call.state {
+        .Running => "en cours…"
+        .Waiting => "autorisation requise"
+        .Failed => "échec"
+        .Done => {
+            if !call.diff.is_empty() { return "" }
+            let n = call.output.trim().split("\n").len()
+            if call.output.trim().is_empty() { "" } else if n == 1 { "1 ligne" } else { "$n lignes" }
+        }
+    }
+}
+
+fn tool_row(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, id: str, call: contract.ToolCall, width: f32) {
+    let fold = "$id/t${call.id}"
+    let open = c.open.contains(fold)
+    let input = tool_input(call.name, call.input)
+    let adv = mono_advance(mut v, 11.5)
+    let what = one_line(target(call, input), columns(width - 320.0, adv))
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover) })
+    v.row_ix(ix * 2, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.on_click(.ToggleFold(fold.clone()))
+        chevron(mut v, "c", open, p.muted_fg)
+        say(mut v, "v", verb(call.name, call.state), if call.state is .Running { p.accent } else { p.muted_fg }, 13.5, ui.FACE_REGULAR)
+        if !what.is_empty() {
+            let chip = boxed(mut v, p.field, 6.0)
+            v.col("w", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: chip }) { mut v =>
+                say(mut v, "t", what, p.fg, 11.5, ui.FACE_MONO)
+            }
+        }
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        let (add, del) = if call.diff.is_empty() { (0u64, 0u64) } else { diff_counts(call.diff) }
+        if add > 0 { say(mut v, "a", "+$add", p.plus, 11.5, ui.FACE_MONO) }
+        if del > 0 { say(mut v, "d", "−$del", p.minus, 11.5, ui.FACE_MONO) }
+        let result = tool_result(call)
+        if !result.is_empty() {
+            let color = match call.state {
+                .Failed => p.fail
+                .Waiting => p.warn_text
+                .Running => p.accent
+                .Done => p.muted_fg
+            }
+            say(mut v, "r", result, color, 12.0, ui.FACE_REGULAR)
+        }
+        match call.state {
+            .Done => icon(mut v, "i", "checkmark", p.ok, 12.0)
+            .Failed => icon(mut v, "i", "xmark", p.fail, 12.0)
+            .Waiting => icon(mut v, "i", "exclamationmark.triangle", p.warn_text, 12.0)
+            .Running => icon(mut v, "i", "arrow.clockwise", p.accent, 12.0)
+        }
+    }
+    if !open { return }
+    v.col_ix(ix * 2 + 1, ui.Box { gap: 6.0, pad: ui.Insets { left: 26.0, top: 4.0, bottom: 6.0 } }) { mut v =>
+        let inner = width - 26.0
+        if !input.command.is_empty() {
+            plain_area(mut v, "in", p, "Commande", input.command, inner, p.fg, true)
+            if !input.options.is_empty() { plain_area(mut v, "opt", p, "Options", input.options, inner, p.fg, false) }
+        } else if call.diff.is_empty() && !input.extra {
+            let pretty = try { std.json.format_pretty(call.input)? } catch { _ => call.input.clone() }
+            let (head, hidden, tail) = cap_output(pretty, 20, 5)
+            let shown = if hidden > 0 { "$head\n… $hidden lignes masquées …\n$tail" } else { head }
+            plain_area(mut v, "in", p, "Demande", shown, inner, p.fg, false)
+        }
+        if !call.output.trim().is_empty() {
+            // A lone CR redraws a progress line: a new line here hides nothing. Output only.
+            let full = strip_ansi(call.output).replace("\r", "\n")
+            let (head, hidden, tail) = cap_output(full, 30, 10)
+            let shown = if hidden > 0 { "$head\n… sortie tronquée : $hidden lignes masquées …\n$tail" } else { head }
+            plain_area_copy(mut v, "out", p, "Sortie", shown, full, inner, if call.state is .Failed { p.fail } else { p.fg })
+        }
+        if !call.diff.is_empty() {
+            let hidden = diff_preview(mut v, "diff", p, call.diff, inner, 80)
+            if hidden > 0 { say(mut v, "more", "… $hidden lignes de plus : voir la relecture des changements", p.muted_fg, 12.0, ui.FACE_REGULAR) }
+        }
+        let raw = "$fold/raw"
+        if !input.extra { fold_row(mut v, 1, p, c.open.contains(raw), "Paramètres complets", p.muted_fg, "", .ToggleFold(raw.clone())) }
+        if input.extra || c.open.contains(raw) { plain_area(mut v, "raw", p, "Paramètres complets", call.input, inner, p.muted_fg, false) }
+    }
+}
+
+/// One part of an assistant message. `ix` keys it under the message.
+fn part(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, parts: Vec<contract.Part>, k: u64, width: f32) {
+    let live = c.streaming && k + 1 == parts.len()
+    match parts[k] {
+        .Text(text) => {
+            v.col_ix(k * 2, ui.Box { gap: 10.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                rich_text(mut v, p, markdown(if live { heal(text) } else { text.clone() }), width - 12.0)
+            }
+        }
+        .Reasoning(text) => reasoning(c, mut v, k, p, "$id/r$k", text, live, width)
+        .Tool(call) => tool_row(c, mut v, k, p, id, call, width)
+    }
+}
+
+fn assistant(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, parts: Vec<contract.Part>, width: f32) {
+    if c.streaming {
+        for k in 0..parts.len() { part(c, mut v, p, id, parts, k, width) }
+        v.row("live", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            let dot = boxed(mut v, p.accent, 4.0)
+            v.rect("d", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            if parts.len() == 0 { say(mut v, "t", "Réflexion…", p.muted_fg, 13.5, ui.FACE_REGULAR) }
+        }
+        return
+    }
+    let (work, answer) = split_turn(parts)
+    if work.len() > 0 {
+        let fold = "$id/w"
+        let open = c.open.contains(fold)
+        let failed: u64 = 0
+        for k in work {
+            if parts[k] is .Tool(call) && call.state is .Failed { failed += 1 }
+        }
+        let extra = if failed == 0 { "" } else if failed == 1 { "· 1 échec" } else { "· $failed échecs" }
+        let columns_left = columns(width - 130.0, 6.6)
+        fold_row(mut v, 100000, p, open, one_line(work_summary(parts), columns_left), p.muted_fg, extra, .ToggleFold(fold))
+        if open {
+            v.col("work", ui.Box { gap: 2.0, pad: ui.Insets { left: 14.0 } }) { mut v =>
+                for k in work { part(c, mut v, p, id, parts, k, width - 14.0) }
+            }
+        }
+    }
+    for k in answer { part(c, mut v, p, id, parts, k, width) }
+}

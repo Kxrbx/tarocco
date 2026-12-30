@@ -1,0 +1,38 @@
+// Server-sent events: bytes in, `data` payloads out. Lines are decoded only once complete, so a
+// chunk may cut anywhere, even inside a UTF-8 character.
+namespace llm
+
+struct Sse {
+    line: std.bytes.Bytes
+    data: str
+    pending: bool
+}
+
+struct BadStream {}
+
+fn sse_new() -> llm.Sse { llm.Sse { line: std.bytes.Bytes.new(), data: "", pending: false } }
+
+fn sse_feed(mut p: llm.Sse, chunk: [u8], mut out: Vec<str>) fails { llm.BadStream } {
+    for b in chunk {
+        if b != '\n' {
+            if p.line.len() >= 8_000_000 { fail llm.BadStream {} }
+            p.line.push_byte(b)
+            continue
+        }
+        let raw = p.line.view_of()
+        let n = raw.len()
+        if n > 0 && raw[n - 1] == '\r' { n -= 1 }
+        let line = try { std.text.from_utf8_slice(raw[0..n])? } catch { _ => fail llm.BadStream {} }
+        p.line.clear()
+        if line.is_empty() {
+            if p.pending { out.push(p.data.clone()) }
+            p.data = ""
+            p.pending = false
+        } else if line.starts_with("data:") {
+            let from: u64 = if line.starts_with("data: ") { 6 } else { 5 }
+            if p.pending { p.data.push("\n") }
+            p.data.push(line[from..])
+            p.pending = true
+        }
+    }
+}

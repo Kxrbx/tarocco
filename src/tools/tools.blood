@@ -1,0 +1,120 @@
+/// Local tools for the HTTP providers, plus git and saved data. Signatures are frozen.
+namespace tools
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Allow, Ask, Deny }
+
+pub struct Outcome { ok: bool, output: str, diff: str }
+
+priv const READ_SPECS: str = r#"{"type":"function","function":{"name":"read","description":"Read a text file. Lines come back as number, tab, text.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative to the project, or absolute"},"offset":{"type":"integer","description":"First line, starting at 1"},"limit":{"type":"integer","description":"Number of lines, 2000 by default"}},"required":["path"]}}},{"type":"function","function":{"name":"list","description":"List one folder. Folders end with /.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Folder, the project by default"}}}}},{"type":"function","function":{"name":"glob","description":"Find files by name pattern such as *.ts or src/**/*.rs. Ignored files are skipped.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"Folder to search, the project by default"}},"required":["pattern"]}}},{"type":"function","function":{"name":"grep","description":"Search file contents with a regular expression. Ignored files and .env files are skipped.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"File or folder, the project by default"},"glob":{"type":"string","description":"Only files matching this pattern"}},"required":["pattern"]}}}"#
+
+priv const WRITE_SPECS: str = r#",{"type":"function","function":{"name":"write","description":"Create a file or replace its whole content.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace one exact piece of text. old_string must appear exactly once in the file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}}},{"type":"function","function":{"name":"shell","description":"Run a command on Windows in the project folder.","parameters":{"type":"object","properties":{"command":{"type":"string"},"shell":{"type":"string","enum":["powershell","cmd"],"description":"powershell by default; cmd takes a single line"},"timeout_ms":{"type":"integer","description":"120000 by default, at most 600000"}},"required":["command"]}}}"#
+
+/// The OpenAI `tools` array, as JSON text.
+pub fn spec(mode: contract.Mode) -> str {
+    let out = "["
+    out.push(READ_SPECS)
+    if mode != .Plan { out.push(WRITE_SPECS) }
+    out.push("]")
+    out
+}
+
+/// Every argument any tool takes. A wrong type or a repeated key makes the input unreadable.
+@derive(std.Json)
+priv struct Args {
+    path: Option<str> = .None
+    offset: Option<u64> = .None
+    limit: Option<u64> = .None
+    content: Option<str> = .None
+    old_string: Option<str> = .None
+    new_string: Option<str> = .None
+    pattern: Option<str> = .None
+    glob: Option<str> = .None
+    command: Option<str> = .None
+    shell: Option<str> = .None
+    timeout_ms: Option<u64> = .None
+}
+
+priv struct Request { args: Args, target: Target, sensitive: bool }
+
+/// Everything `verdict` and `call` share, so `call` refuses exactly what `verdict` denies.
+priv fn prepare(name: str, input: str, cwd: str) -> Option<Request> needs { std.sys.Fs } {
+    // Some providers send "" for a call without arguments.
+    let text = if input.trim() == "" { "{}" } else { input.clone() }
+    let args: Args = try { std.json.decode(text)? } catch { _ => return .None }
+    let complete = match name {
+        "read" => args.path is .Some
+        "write" => args.path is .Some && args.content is .Some
+        "edit" => args.path is .Some && args.old_string is .Some && args.new_string is .Some
+        "list" => true
+        "glob" | "grep" => args.pattern is .Some
+        "shell" => (args.command ?? "").trim() != "" && ((args.shell ?? "powershell") == "powershell" || (args.shell ?? "") == "cmd")
+        _ => false
+    }
+    if !complete { return .None }
+    let raw = if name == "shell" { "." } else { args.path ?? "." }
+    let target = resolve(cwd, raw)?
+    let writing = name == "write" || name == "edit"
+    let sensitive = guarded(target.rel, writing) || guarded(target.named, writing) || in_data_dir(target.path)
+    .Some(Request { args, target, sensitive })
+}
+
+/// Decides before running. `input` is the untrusted JSON written by the model.
+pub fn verdict(name: str, input: str, cwd: str, mode: contract.Mode) -> tools.Verdict needs { std.sys.Fs } {
+    let request = prepare(name, input, cwd) ?? return .Deny
+    if name == "shell" { return if mode == .Plan { .Deny } else { .Ask } }
+    let writing = name == "write" || name == "edit"
+    if writing && mode == .Plan { return .Deny }
+    if !request.target.inside || request.sensitive { return .Ask }
+    if writing && mode == .Manual { return .Ask }
+    .Allow
+}
+
+priv fn fail_with(text: str) -> tools.Outcome { Outcome { ok: false, output: text.clone(), diff: "" } }
+
+priv fn done(text: str) -> tools.Outcome { Outcome { ok: true, output: text.clone(), diff: "" } }
+
+/// The real path the call would touch, links followed (the project folder for `shell`); "" when
+/// the call is refused. Compare it before and after a question to the user.
+pub fn target(name: str, input: str, cwd: str) -> str needs { std.sys.Fs } {
+    let request = prepare(name, input, cwd) ?? return ""
+    request.target.path.clone()
+}
+
+priv const MAX_PREVIEW: u64 = 100_000
+
+/// What `write` or `edit` would change against the file as it is now, as a unified diff; "" for
+/// other tools and for calls that would fail.
+pub fn preview(name: str, input: str, cwd: str) -> str needs { std.sys.Fs } {
+    let r = prepare(name, input, cwd) ?? return ""
+    let planned = match name {
+        "write" => planned_write(r.target, r.args.content ?? "")
+        "edit" => planned_edit(r.target, r.args.old_string ?? "", r.args.new_string ?? "")
+        _ => return ""
+    }
+    let diff = match planned {
+        .Ok(c) => change_diff(r.target, c)
+        .Err(_) => return ""
+    }
+    if diff.len() <= MAX_PREVIEW { return diff }
+    let kept = cut(diff, MAX_PREVIEW)
+    let end = try { std.text.rfind(kept, "\n")? } catch { _ => kept.len() }
+    // A line starting with `\` is a note, not a change.
+    "${kept[0..end]}\n\\ Aperçu coupé : la suite des changements n'est pas montrée.\n"
+}
+
+/// `stopped` is polled while a long tool runs: once true, the tool ends and says so.
+pub fn call(name: str, input: str, cwd: str, stopped: () -> bool) -> tools.Outcome needs { std.sys.Fs, std.sys.Process } {
+    // The path is resolved again here: it may have changed since `verdict`.
+    let r = prepare(name, input, cwd) ?? return fail_with("Refused: unknown tool, unreadable input or forbidden path.")
+    match name {
+        "read" => read_file(r.target, r.args.offset ?? 1, r.args.limit ?? 2000)
+        "write" => save(r.target, planned_write(r.target, r.args.content ?? ""))
+        "edit" => save(r.target, planned_edit(r.target, r.args.old_string ?? "", r.args.new_string ?? ""))
+        "list" => list_dir(r.target)
+        "glob" => glob_files(r.target, r.args.pattern ?? "", stopped)
+        "grep" => grep_files(r.target, r.args.pattern ?? "", r.args.glob ?? "", r.sensitive, stopped)
+        "shell" => run_shell(r.target.path, r.args.command ?? "", r.args.shell ?? "powershell", r.args.timeout_ms ?? 120_000, stopped)
+        _ => fail_with("Unknown tool.")
+    }
+}
