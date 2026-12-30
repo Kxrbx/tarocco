@@ -500,8 +500,9 @@ fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.s
     }
     let twin = contract.Server { name: "My_Server", link: .Stdio { command: "a", args: [], env: [] }, enabled: true, scope: .User }
     let other = contract.Server { name: "My Server", link: .Stdio { command: "b", args: [], env: [] }, enabled: true, scope: .Project }
-    // Nothing secret: the scrub is left alone.
-    assert !claude.launch([twin.clone()], project, env, "n", []).vars.contains("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
+    // A token may sit in an argument or an address: any server sets the scrub, none leaves it alone.
+    assert claude.launch([twin.clone()], project, env, "n", []).vars.contains("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
+    assert claude.launch([], project, env, "n", []).vars.is_empty()
     let with = env.clone()
     with.push("HOME_X=h")
     let second = contract.Job { provider: .Claude, model: "", mode: .Plan, cwd: project.clone(), session: "", base_url: "", key: "", history: [], servers: [local, web, twin, other], skills: [skill, known], skills_off: ["off-one"] }

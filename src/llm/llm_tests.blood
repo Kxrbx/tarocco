@@ -280,8 +280,13 @@ fn drive(script: Vec<llm.Mock>, allow: bool, stop_at: str, again: bool) -> llm.T
     }
     if stop_at == "run" {
         let child = try { std.num.parse_u64(std.sys.Fs.read_text("$doomed\\pid.txt")?.trim())? } catch { _ => 0u64 }
-        // Signal 0 only asks whether the process exists.
-        if child == 0 || try { std.sys.Process.kill(child, 0)?; true } catch { _ => false } { log.push("[child alive]") }
+        if child == 0 { log.push("[no child]") }
+        // Signal 0 only asks whether the process exists. Windows ends a killed tree a moment later.
+        let since = std.sys.Clock.now()
+        while try { std.sys.Process.kill(child, 0)?; true } catch { _ => false } {
+            if std.sys.Clock.now() - since > 5_000_000_000 { log.push("[child alive]"); break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
     }
     if in_project || stop_at == "run" { try { std.sys.Fs.remove_tree(doomed)? } catch { _ => {} } }
     llm.Trace { log, requests }
@@ -426,7 +431,8 @@ test "engine: interrupt stops a running command and its processes, the model is 
         let end = events_of([says("ok"), stops()], true)
         let t = drive([answer("200 OK", "", events_of([call], true)), answer("200 OK", "", end)], true, "run", true)?
         assert t.log.contains("[end:c1 false ") && t.log.contains("Stopped by the user")
-        assert !t.log.contains("[slow stop]") && !t.log.contains("[child alive]")
+        assert !t.log.contains("[no child]") && !t.log.contains("[child alive]")
+        assert !t.log.contains("[slow stop]")
         assert t.requests[1].contains("Stopped by the user")
     }
 }

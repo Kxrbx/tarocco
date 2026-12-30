@@ -97,8 +97,8 @@ fn command_line(exe: str, env: Vec<str>, st: claude.State, launch: claude.Launch
         std.sys.arg(mut cmd, st.session)
     }
     std.sys.in_dir(mut cmd, st.cwd)
-    // With secrets the launch sets the scrub: an inherited value must not stand next to it.
-    let child: Vec<str> = [e.clone() for e in env if launch.secrets.is_empty() || !std.text.lower(e).starts_with("claude_code_subprocess_env_scrub=")]
+    // With servers the launch sets the scrub: an inherited value must not stand next to it.
+    let child: Vec<str> = [e.clone() for e in env if launch.vars.is_empty() || !std.text.lower(e).starts_with("claude_code_subprocess_env_scrub=")]
     for line in launch.vars { child.push(line.clone()) }
     cmd.env = .Some(move child)
     cmd

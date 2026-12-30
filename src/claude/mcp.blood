@@ -103,8 +103,9 @@ pub fn launch(list: Vec<contract.Server>, cwd: str, env: Vec<str>, nonce: str, o
     out.args.push("--settings")
     out.args.push(settings)
     // The CLI's documented scrub: variables that look like credentials, ours by their `_SECRET`
-    // name, do not reach its shell, its hooks or what its MCP servers inherit.
-    if !out.secrets.is_empty() { out.vars.push("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1") }
+    // name, do not reach its shell, its hooks or what its MCP servers inherit. Arguments and
+    // addresses count too: a token may sit there.
+    if !out.vars.is_empty() { out.vars.push("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1") }
     out
 }
 
