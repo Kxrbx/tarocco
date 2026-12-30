@@ -38,13 +38,21 @@ pub enum Msg {
     SetBaseUrl(str)
     SignInClaude
     SetTheme(blocks.ThemeMode)
+    /// Settings, open on one of its pages.
+    OpenSettings(blocks.Page)
+    /// Puts `/name ` at the start of the composer.
+    UseSkill(str)
 }
 
 @derive(Copy, Eq, Show)
 pub enum Tab { Chat, Diff }
 
 @derive(Copy, Eq, Show)
-pub enum Popup { Models, Modes, Palette, Settings, Trust, ConfirmRevert }
+pub enum Popup { Models, Modes, Palette, Settings, Trust, ConfirmRevert, ConfirmRemove }
+
+/// The pages of Settings.
+@derive(Copy, Eq, Show)
+pub enum Page { General, Servers, Skills }
 
 @derive(Copy, Eq, Show)
 pub enum ThemeMode { System, Light, Dark }

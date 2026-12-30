@@ -127,8 +127,8 @@ pub fn valid_model(name: str) -> bool {
 
 /// Why this job cannot start a CLI, or "".
 pub fn refusal(st: claude.State) -> str {
-    if !std.path.is_fully_qualified_win(st.cwd) { return "le dossier du projet est invalide" }
-    if !st.session.is_empty() && !claude.valid_session(st.session) { return "l'identifiant de session est invalide" }
-    if !claude.valid_model(st.model) { return "le nom du modèle est invalide" }
+    if !std.path.is_fully_qualified_win(st.cwd) { return "Invalid project folder" }
+    if !st.session.is_empty() && !claude.valid_session(st.session) { return "Invalid session ID" }
+    if !claude.valid_model(st.model) { return "Invalid model name" }
     ""
 }

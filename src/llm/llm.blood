@@ -112,43 +112,43 @@ fn emit(events: std.sync.Channel<contract.Event>, move event: contract.Event) {
 fn request_headers(provider: contract.Provider, key: str, session: str) -> Option<str> {
     let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "text/event-stream"), ("Authorization", "Bearer $key")]
     if provider is .OpenCodeGo { headers.push(("x-opencode-session", session.clone())) }
-    header_block(headers)
+    net.header_block(headers)
 }
 
 /// Waits for the next step of an exchange; 0 means the engine was told to stop.
-fn wait_step(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> i32 needs { llm.Http } {
+fn wait_step(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> i32 needs { net.Http } {
     while true {
         engine_poll(mut e, cmds)
         if e.stop { return 0 }
-        let step = llm.Http.next(h, 100)
+        let step = net.Http.next(h, 100)
         if step != 0 { return step }
     }
     0
 }
 
 /// The body of an error answer, capped.
-fn error_body(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> str needs { llm.Http } {
+fn error_body(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, h: u64) -> str needs { net.Http } {
     let body = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(8192, 0)
     while body.len() < 65536 && wait_step(mut e, cmds, h) == 2 {
-        let n = llm.Http.take(h, mut chunk)
+        let n = net.Http.take(h, mut chunk)
         body.push_bytes(chunk.view_of()[0..n])
     }
     try { std.text.from_utf8_slice(body.view_of())? } catch { _ => "" }
 }
 
 /// Reads the event stream into `reply`, showing text as it comes.
-fn read_stream(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, h: u64, mut reply: llm.Reply) needs { llm.Http } {
-    let sse = sse_new()
+fn read_stream(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, h: u64, mut reply: llm.Reply) needs { net.Http } {
+    let sse = net.sse_new()
     let chunk: Vec<u8> = Vec.filled(8192, 0)
     while !reply.done && reply.error.is_empty() {
         let step = wait_step(mut e, cmds, h)
         if step != 2 { break }
-        let n = llm.Http.take(h, mut chunk)
+        let n = net.Http.take(h, mut chunk)
         let lines: Vec<str> = []
         let shown: Vec<contract.Event> = []
         let readable = try {
-            sse_feed(mut sse, chunk.view_of()[0..n], mut lines)?
+            net.sse_feed(mut sse, chunk.view_of()[0..n], mut lines)?
             for data in lines {
                 if !reply.done && reply.error.is_empty() { reply_apply(mut reply, data, mut shown)? }
             }
@@ -156,64 +156,64 @@ fn read_stream(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, even
         } catch { _ => false }
         for event in move shown { emit(events, move event) }
         if !readable {
-            reply.error = "Réponse illisible du service. Relancez votre demande."
+            reply.error = "Unreadable response from the service. Send your request again."
             return
         }
     }
     if e.stop { return }
     if !reply.error.is_empty() {
         let detail = redact(reply.error, e.key)
-        reply.error = if mentions_length(detail) { status_error(413, "") } else { "Le service a interrompu la réponse : $detail. Relancez votre demande." }
+        reply.error = if mentions_length(detail) { status_error(413, "") } else { "The service interrupted the response: $detail. Send your request again." }
     } else if !reply.done && reply.finish.is_empty() {
-        reply.error = "Connexion interrompue pendant la réponse. Relancez votre demande."
+        reply.error = "Connection interrupted during the response. Send your request again."
     }
 }
 
 /// One request, retried on 429 and 5xx, before anything has been shown.
-fn exchange(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, body: str) -> llm.Reply needs { llm.Http } {
+fn exchange(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, body: str) -> llm.Reply needs { net.Http } {
     let reply = reply_new()
     if e.key.is_empty() {
-        reply.error = "Aucune clé API. Ajoutez votre clé dans les réglages."
+        reply.error = "No API key. Add your key in settings."
         return reply
     }
-    let .Some(address) = parse_url("${e.base}/chat/completions") else {
-        reply.error = "Adresse du service invalide. Utilisez une adresse en https:// dans les réglages."
+    let .Some(address) = net.parse_url("${e.base}/chat/completions") else {
+        reply.error = "Invalid service address. Use an https:// address in settings."
         return reply
     }
     let headers = request_headers(e.provider, e.key, e.session)
     if headers.is_none() {
-        reply.error = "La clé API contient des caractères interdits. Collez-la à nouveau dans les réglages."
+        reply.error = "The API key contains forbidden characters. Paste it again in settings."
         return reply
     }
     let head = headers ?? ""
     for attempt in 0..4u64 {
         let h: u64 = 0
-        try { h = http_open(address, "POST", head, body)? } catch {
-            llm.NetError { code } => {
+        try { h = net.http_open(address, "POST", head, body)? } catch {
+            net.NetError { code } => {
                 reply.error = net_error(code)
                 return reply
             }
         }
         let pause: u64 = 0
         {
-            defer llm.Http.close(h)
+            defer net.Http.close(h)
             let step = wait_step(mut e, cmds, h)
             if e.stop { return reply }
             if step < 0 {
-                reply.error = net_error(net_code(step))
+                reply.error = net_error(net.net_code(step))
                 return reply
             }
-            let status = llm.Http.status(h).to_u64()
+            let status = net.Http.status(h).to_u64()
             if status == 200 {
                 read_stream(mut e, cmds, events, h, mut reply)
                 return reply
             }
-            let asked = llm.Http.retry_after(h).to_u64()
+            let asked = net.Http.retry_after(h).to_u64()
             let detail = detail_of(error_body(mut e, cmds, h), e.key)
             let again = (status == 429 || status >= 500) && attempt < 3 && asked <= 30
             if !again {
                 reply.error = status_error(status, detail)
-                if asked > 30 { reply.error.push(" Nouvel essai possible dans ${(asked + 59) / 60} min.") }
+                if asked > 30 { reply.error.push(" Next retry possible in ${(asked + 59) / 60} min.") }
                 return reply
             }
             pause = if asked > 0 { asked } else { 1u64 << attempt }
@@ -250,16 +250,16 @@ fn within(path: str, root: str) -> bool {
 
 /// The card's short explanation; `root` is the real project folder.
 fn ask_reason(name: str, root: str, target: str, outside: bool) -> str {
-    if name == "shell" { return "Cette commande peut modifier des fichiers ou sortir du projet." }
-    if !outside { return "Cette action modifie un fichier du projet." }
-    if within(target, root) { "Fichier protégé : git, secrets ou réglages." } else { "La cible est hors du projet." }
+    if name == "shell" { return "This command may modify files or go outside the project." }
+    if !outside { return "This action modifies a file in the project." }
+    if within(target, root) { "Protected file: git, secrets, or settings." } else { "The target is outside the project." }
 }
 
 /// Asks the window; false when refused, interrupted, or forbidden by a new mode meanwhile.
 /// `key` is what "always" remembers, "" for what is asked every time.
-fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call, key: str, target: str, outside: bool) -> bool needs { llm.Http, std.sys.Fs } {
+fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call, key: str, target: str, outside: bool) -> bool needs { net.Http, std.sys.Fs } {
     // Unique across engines: a card left by a stopped one must never answer a new call.
-    let id = "ask-${llm.Http.serial()}"
+    let id = "ask-${net.Http.serial()}"
     let reason = ask_reason(call.name, tools.target("list", "{}", e.cwd), target, outside)
     let diff = tools.preview(call.name, call.args, e.cwd)
     emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff })
@@ -293,7 +293,7 @@ fn still_allowed(now: tools.Verdict, approved: bool) -> bool {
 }
 
 /// Runs one call under its verdict and returns the text the model gets back.
-fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { llm.Http, std.sys.Fs, std.sys.Process } {
+fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { net.Http, std.sys.Fs, std.sys.Process } {
     engine_poll(mut e, cmds)
     let go = false
     let approved = false
@@ -357,7 +357,7 @@ fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events:
 }
 
 /// Send, stream, run the tools, send their results, until the model stops.
-fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { llm.Http, std.sys.Fs, std.sys.Process } {
+fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { net.Http, std.sys.Fs, std.sys.Process } {
     e.stop = false
     e.wire.push(user_message(text))
     for step in 0..50u64 {
@@ -374,7 +374,7 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
             if !reply.text.is_empty() { e.wire.push(assistant_message(reply.text, "", [])) }
             if e.stop { break }
             // A message too long to send must not stay and poison every later request.
-            if step == 0 && reply.error.starts_with("Message trop long") { let _ = e.wire.pop() ?? "" }
+            if step == 0 && reply.error.starts_with("Message too long") { let _ = e.wire.pop() ?? "" }
             emit(events, .TurnEnd { error: reply.error.clone() })
             return
         }
@@ -384,7 +384,7 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
             e.wire.push(assistant_message(reply.text, reasoning, reply.calls))
         }
         if reply.calls.is_empty() {
-            let error = if reply.finish == "length" { "Réponse coupée : longueur maximale atteinte. Envoyez « continue » pour la suite." } else { "" }
+            let error = if reply.finish == "length" { "Response truncated: maximum length reached. Send \"continue\" to go on." } else { "" }
             emit(events, .TurnEnd { error: error.clone() })
             return
         }
@@ -394,12 +394,12 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
         }
     }
     engine_poll(mut e, cmds)
-    let error = if e.stop { "" } else { "Limite de 50 étapes atteinte. Envoyez « continue » pour poursuivre." }
+    let error = if e.stop { "" } else { "Reached the limit of 50 steps. Send \"continue\" to keep going." }
     emit(events, .TurnEnd { error: error.clone() })
 }
 
 /// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
-pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { llm.Http, std.sys.Fs, std.sys.Process } {
+pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { net.Http, std.sys.Fs, std.sys.Process } {
     let e = engine_new(job)
     while !e.quit {
         if !e.queued.is_empty() {
@@ -414,21 +414,21 @@ pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: 
 }
 
 /// The body of a successful GET, waiting at most about 20 s.
-fn fetch_text(url: llm.Url, headers: str) -> Option<str> needs { llm.Http } {
+fn fetch_text(url: net.Url, headers: str) -> Option<str> needs { net.Http } {
     let h: u64 = 0
-    try { h = http_open(url, "GET", headers, "")? } catch { _ => return .None }
-    defer llm.Http.close(h)
+    try { h = net.http_open(url, "GET", headers, "")? } catch { _ => return .None }
+    defer net.Http.close(h)
     let body = std.bytes.Bytes.new()
     let chunk: Vec<u8> = Vec.filled(8192, 0)
     let idle: u64 = 0
     while idle < 200 && body.len() < 8_000_000 {
-        let step = llm.Http.next(h, 100)
+        let step = net.Http.next(h, 100)
         if step == 0 {
             idle += 1
         } else if step == 1 {
-            if llm.Http.status(h) != 200 { return .None }
+            if net.Http.status(h) != 200 { return .None }
         } else if step == 2 {
-            let n = llm.Http.take(h, mut chunk)
+            let n = net.Http.take(h, mut chunk)
             body.push_bytes(chunk.view_of()[0..n])
         } else if step == 3 {
             return try { .Some(std.text.from_utf8_slice(body.view_of())?) } catch { _ => .None }
@@ -440,7 +440,7 @@ fn fetch_text(url: llm.Url, headers: str) -> Option<str> needs { llm.Http } {
 }
 
 /// Lists the chat models of an HTTP provider; an empty list when it cannot be reached.
-pub fn models(provider: contract.Provider, base_url: str, key: str) -> Vec<contract.Model> needs { llm.Http } {
+pub fn models(provider: contract.Provider, base_url: str, key: str) -> Vec<contract.Model> needs { net.Http } {
     let address: str = base_url.trim()
     while address.ends_with("/") { address = address[0..address.len() - 1].clone() }
     let headers: Vec<(str, str)> = []
@@ -451,8 +451,8 @@ pub fn models(provider: contract.Provider, base_url: str, key: str) -> Vec<contr
         // A compatible server of the user's own may want the key even here.
         .OpenGateway => if !key.trim().is_empty() { headers.push(("Authorization", "Bearer ${key.trim()}")) }
     }
-    let .Some(url) = parse_url("$address/models") else { return [] }
-    let .Some(head) = header_block(headers) else { return [] }
+    let .Some(url) = net.parse_url("$address/models") else { return [] }
+    let .Some(head) = net.header_block(headers) else { return [] }
     match fetch_text(url, head) {
         .Some(body) => parse_models(provider, body)
         .None => []

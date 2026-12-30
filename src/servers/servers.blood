@@ -1,0 +1,37 @@
+/// MCP client. Stub: names and signatures are final.
+namespace servers
+
+pub fn parse(text: str, scope: contract.Scope) -> Option<Vec<contract.Server>> { .None }
+pub fn render(list: Vec<contract.Server>) -> str { "{\"mcpServers\":{}}" }
+pub fn project(cwd: str) -> Vec<contract.Server> needs { std.sys.Fs } { [] }
+pub fn fingerprint(cwd: str, server: contract.Server) -> str { "" }
+pub fn variables(server: contract.Server) -> Vec<str> { [] }
+pub fn expand(server: contract.Server, env: Vec<str>) -> Option<contract.Server> { .None }
+
+struct Conn {
+    child: Option<std.sys.IoChild>
+}
+
+pub struct Hub {
+    priv conns: Vec<servers.Conn>
+}
+
+/// Starts every server of `list` (it expands `${VAR}` itself: do not call `expand` first).
+/// `env` is the process environment as "NAME=value".
+pub fn open(list: Vec<contract.Server>, cwd: str, env: Vec<str>) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+    Hub { conns: Vec.new_linear<servers.Conn>() }
+}
+pub fn specs(hub: servers.Hub, mode: contract.Mode) -> str { "" }
+pub fn owns(hub: servers.Hub, tool: str) -> bool { false }
+pub fn read_only(hub: servers.Hub, tool: str) -> bool { false }
+pub fn call(mut hub: servers.Hub, tool: str, input: str, stopped: () -> bool) -> tools.Outcome needs { std.sys.Process, std.sys.Clock, net.Http } {
+    tools.Outcome { ok: false, output: "Unknown MCP tool.", diff: "" }
+}
+pub fn events(mut hub: servers.Hub) -> Vec<contract.Event> needs { std.sys.Process, std.sys.Clock, net.Http } { [] }
+pub fn close(move hub: servers.Hub) needs { std.sys.Process, std.sys.Clock, net.Http } {
+    let Hub { conns } = move hub
+    conns.drain_with({ move c =>
+        let Conn { child } = move c
+        if move child is .Some(c) { c.abort() }
+    })
+}

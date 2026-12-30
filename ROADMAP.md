@@ -19,4 +19,4 @@
 - [ ] Built-in terminal
 - [ ] Files tab and attachments
 - [ ] Mouse selection in the conversation
-- [ ] English interface
+- [x] English interface

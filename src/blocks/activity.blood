@@ -144,7 +144,7 @@ pub fn one_line(s: str, max: u64) -> str {
 
 fn target(call: contract.ToolCall, input: blocks.ToolInput) -> str {
     if !input.command.is_empty() { return input.command.clone() }
-    if !input.pattern.is_empty() && !input.path.is_empty() { return "${input.pattern} dans ${input.path}" }
+    if !input.pattern.is_empty() && !input.path.is_empty() { return "${input.pattern} in ${input.path}" }
     if !input.path.is_empty() { return input.path.clone() }
     if !input.pattern.is_empty() { return input.pattern.clone() }
     ""
@@ -152,21 +152,21 @@ fn target(call: contract.ToolCall, input: blocks.ToolInput) -> str {
 
 pub fn verb(name: str, state: contract.ToolState) -> str {
     let (now, done, want, noun) = match act(name) {
-        .Command => ("Exécute", "Exécuté", "exécuter", "exécution")
-        .Write => ("Écrit", "Écrit", "écrire", "écriture")
-        .Edit => ("Modifie", "Modifié", "modifier", "modification")
-        .Read => ("Lit", "Lu", "lire", "lecture")
-        .Search => ("Cherche", "Cherché", "chercher", "recherche")
-        .List => ("Explore", "Exploré", "explorer", "exploration")
-        .Web => ("Consulte", "Consulté", "consulter", "consultation")
-        .Todo => ("Planifie", "Plan mis à jour", "planifier", "planification")
-        .Other => ("Utilise ${visible(name)}", "Utilisé ${visible(name)}", "utiliser ${visible(name)}", visible(name))
+        .Command => ("Runs", "Ran", "run", "command")
+        .Write => ("Writes", "Wrote", "write", "write")
+        .Edit => ("Edits", "Edited", "edit", "edit")
+        .Read => ("Reads", "Read", "read", "read")
+        .Search => ("Searches", "Searched", "search", "search")
+        .List => ("Explores", "Explored", "explore", "listing")
+        .Web => ("Browses", "Browsed", "browse", "web")
+        .Todo => ("Plans", "Plan updated", "plan", "plan")
+        .Other => ("Uses ${visible(name)}", "Used ${visible(name)}", "use ${visible(name)}", visible(name))
     }
     match state {
         .Running => now
-        .Waiting => "Veut $want"
+        .Waiting => "Wants to $want"
         .Done => done
-        .Failed => "Échec : $noun"
+        .Failed => "Failed: $noun"
     }
 }
 
@@ -192,7 +192,7 @@ fn short_list(names: Vec<str>) -> str {
     out
 }
 
-/// "3 outils · lu a.rs, b.rs · modifié c.rs · exécuté cargo test"
+/// "3 tools · read a.rs, b.rs · edited c.rs · ran cargo test"
 pub fn work_summary(parts: Vec<contract.Part>) -> str {
     let read: Vec<str> = []
     let changed: Vec<str> = []
@@ -217,10 +217,10 @@ pub fn work_summary(parts: Vec<contract.Part>) -> str {
             _ => {}
         }
     }
-    let out = if count == 1 { "1 outil" } else { "$count outils" }
-    if read.len() > 0 { out.push(" · lu ${short_list(read)}") }
-    if changed.len() > 0 { out.push(" · modifié ${short_list(changed)}") }
-    if ran.len() > 0 { out.push(" · exécuté ${short_list(ran)}") }
+    let out = if count == 1 { "1 tool" } else { "$count tools" }
+    if read.len() > 0 { out.push(" · read ${short_list(read)}") }
+    if changed.len() > 0 { out.push(" · edited ${short_list(changed)}") }
+    if ran.len() > 0 { out.push(" · ran ${short_list(ran)}") }
     out
 }
 
@@ -271,7 +271,7 @@ fn fold_row<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, open: bool, label:
 
 fn reasoning(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, id: str, text: str, live: bool, width: f32) {
     let (open, key) = reasoning_open(c.open, id, live)
-    let label = if live { "Réflexion en cours…" } else { "Raisonnement" }
+    let label = if live { "Thinking…" } else { "Reasoning" }
     fold_row(mut v, ix * 2, p, open, label, if live { p.accent } else { p.muted_fg }, "", .ToggleFold(key))
     if open {
         v.col_ix(ix * 2 + 1, ui.Box { pad: ui.Insets { left: 26.0, top: 2.0, bottom: 4.0 } }) { mut v =>
@@ -283,13 +283,13 @@ fn reasoning(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, 
 
 priv fn tool_result(call: contract.ToolCall) -> str {
     match call.state {
-        .Running => "en cours…"
-        .Waiting => "autorisation requise"
-        .Failed => "échec"
+        .Running => "running…"
+        .Waiting => "approval required"
+        .Failed => "failed"
         .Done => {
             if !call.diff.is_empty() { return "" }
             let n = call.output.trim().split("\n").len()
-            if call.output.trim().is_empty() { "" } else if n == 1 { "1 ligne" } else { "$n lignes" }
+            if call.output.trim().is_empty() { "" } else if n == 1 { "1 line" } else { "$n lines" }
         }
     }
 }
@@ -336,28 +336,28 @@ fn tool_row(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, i
     v.col_ix(ix * 2 + 1, ui.Box { gap: 6.0, pad: ui.Insets { left: 26.0, top: 4.0, bottom: 6.0 } }) { mut v =>
         let inner = width - 26.0
         if !input.command.is_empty() {
-            plain_area(mut v, "in", p, "Commande", input.command, inner, p.fg, true)
+            plain_area(mut v, "in", p, "Command", input.command, inner, p.fg, true)
             if !input.options.is_empty() { plain_area(mut v, "opt", p, "Options", input.options, inner, p.fg, false) }
         } else if call.diff.is_empty() && !input.extra {
             let pretty = try { std.json.format_pretty(call.input)? } catch { _ => call.input.clone() }
             let (head, hidden, tail) = cap_output(pretty, 20, 5)
-            let shown = if hidden > 0 { "$head\n… $hidden lignes masquées …\n$tail" } else { head }
-            plain_area(mut v, "in", p, "Demande", shown, inner, p.fg, false)
+            let shown = if hidden > 0 { "$head\n… $hidden lines hidden …\n$tail" } else { head }
+            plain_area(mut v, "in", p, "Request", shown, inner, p.fg, false)
         }
         if !call.output.trim().is_empty() {
             // A lone CR redraws a progress line: a new line here hides nothing. Output only.
             let full = strip_ansi(call.output).replace("\r", "\n")
             let (head, hidden, tail) = cap_output(full, 30, 10)
-            let shown = if hidden > 0 { "$head\n… sortie tronquée : $hidden lignes masquées …\n$tail" } else { head }
-            plain_area_copy(mut v, "out", p, "Sortie", shown, full, inner, if call.state is .Failed { p.fail } else { p.fg })
+            let shown = if hidden > 0 { "$head\n… output truncated: $hidden lines hidden …\n$tail" } else { head }
+            plain_area_copy(mut v, "out", p, "Output", shown, full, inner, if call.state is .Failed { p.fail } else { p.fg })
         }
         if !call.diff.is_empty() {
             let hidden = diff_preview(mut v, "diff", p, call.diff, inner, 80)
-            if hidden > 0 { say(mut v, "more", "… $hidden lignes de plus : voir la relecture des changements", p.muted_fg, 12.0, ui.FACE_REGULAR) }
+            if hidden > 0 { say(mut v, "more", "… $hidden more lines in the diff review", p.muted_fg, 12.0, ui.FACE_REGULAR) }
         }
         let raw = "$fold/raw"
-        if !input.extra { fold_row(mut v, 1, p, c.open.contains(raw), "Paramètres complets", p.muted_fg, "", .ToggleFold(raw.clone())) }
-        if input.extra || c.open.contains(raw) { plain_area(mut v, "raw", p, "Paramètres complets", call.input, inner, p.muted_fg, false) }
+        if !input.extra { fold_row(mut v, 1, p, c.open.contains(raw), "Full parameters", p.muted_fg, "", .ToggleFold(raw.clone())) }
+        if input.extra || c.open.contains(raw) { plain_area(mut v, "raw", p, "Full parameters", call.input, inner, p.muted_fg, false) }
     }
 }
 
@@ -381,7 +381,7 @@ fn assistant(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, 
         v.row("live", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             let dot = boxed(mut v, p.accent, 4.0)
             v.rect("d", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
-            if parts.len() == 0 { say(mut v, "t", "Réflexion…", p.muted_fg, 13.5, ui.FACE_REGULAR) }
+            if parts.len() == 0 { say(mut v, "t", "Thinking…", p.muted_fg, 13.5, ui.FACE_REGULAR) }
         }
         return
     }
@@ -393,7 +393,7 @@ fn assistant(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, 
         for k in work {
             if parts[k] is .Tool(call) && call.state is .Failed { failed += 1 }
         }
-        let extra = if failed == 0 { "" } else if failed == 1 { "· 1 échec" } else { "· $failed échecs" }
+        let extra = if failed == 0 { "" } else if failed == 1 { "· 1 failure" } else { "· $failed failures" }
         let columns_left = columns(width - 130.0, 6.6)
         fold_row(mut v, 100000, p, open, one_line(work_summary(parts), columns_left), p.muted_fg, extra, .ToggleFold(fold))
         if open {

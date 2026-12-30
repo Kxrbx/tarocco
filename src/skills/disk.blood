@@ -1,0 +1,79 @@
+/// Where a skill's files really are. Links and junctions are followed before anything is trusted.
+namespace skills
+
+/// Windows path comparison ignores ASCII letter case.
+priv fn low(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn under(path: str, dir: str) -> bool {
+    low(path) == low(dir) || low(path).starts_with("${low(dir)}\\")
+}
+
+/// `C:` or `\\server\share`, then plain components. None for anything relative.
+priv fn split_path(raw: str) -> Option<(str, Vec<str>)> {
+    let p = raw.replace("/", "\\")
+    // Junction targets may come back as `\\?\C:\...` or `\??\C:\...`.
+    if (p.starts_with("\\\\?\\") || p.starts_with("\\??\\")) && p.len() >= 6 && p.byte(5) == ':' { p = p[4..].clone() }
+    let bits = p.split("\\")
+    let root = ""
+    let first: u64 = 1
+    if p.starts_with("\\\\") {
+        if bits.len() < 4 || bits[2] == "" || bits[2] == "?" || bits[2] == "." || bits[3] == "" { return .None }
+        root = "\\\\${bits[2]}\\${bits[3]}"
+        first = 4
+    } else {
+        if p.len() < 3 || p.byte(1) != ':' || p.byte(2) != '\\' { return .None }
+        root = p[0..2].clone()
+    }
+    let parts: Vec<str> = []
+    for i in first..bits.len() {
+        if bits[i] == "" || bits[i] == "." { continue }
+        if bits[i] == ".." {
+            if parts.len() > 0 { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        parts.push(bits[i].clone())
+    }
+    .Some((root, parts))
+}
+
+/// `name` inside the real folder `dir`, with its link followed: real path and what is there.
+priv fn step(dir: str, name: str, depth: u64) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let here = "$dir\\$name"
+    let info = try { std.sys.Fs.stat(here)? } catch { _ => return .None }
+    if !(info.kind is .Symlink) { return .Some((here, info)) }
+    if depth >= 16 { return .None }
+    let to = try { std.sys.Fs.read_link(here)? } catch { _ => return .None }
+    if to == "" { return .None }
+    if to.starts_with("\\\\?\\") || to.starts_with("\\??\\") { to = to[4..].clone() }
+    // Opening a remote path sends the user's Windows credentials to that server.
+    if to.starts_with("\\\\") || to.starts_with("//") { return .None }
+    let drive = to.len() >= 2 && to.byte(1) == ':'
+    let full = if drive { to } else if to.starts_with("\\") || to.starts_with("/") { "${dir[0..2]}$to" } else { "$dir\\$to" }
+    let path = real(full, depth + 1)?
+    let target = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    .Some((path, target))
+}
+
+/// The absolute path `raw` really leads to; None when it does not exist or cannot be trusted.
+priv fn real(raw: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    let (root, parts) = split_path(raw)?
+    let at = root.clone()
+    for part in parts {
+        let (next, _) = step(at, part, depth)?
+        at = next.clone()
+    }
+    .Some(if parts.len() == 0 { "$at\\" } else { at })
+}
+
+/// At most `max` bytes from the start of a file.
+priv fn head(path: str, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, max, mut out)?
+    } catch {
+        _ => return .None
+    }
+    .Some(move out)
+}

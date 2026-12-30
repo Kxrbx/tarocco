@@ -1,0 +1,7 @@
+Package {
+    name: "net"
+    ffi: Ffi {
+        symbols: ["bh_*"]
+        windows: Link { c_sources: ["http.c"], libs: ["winhttp"] }
+    }
+}

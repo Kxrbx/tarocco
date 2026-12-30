@@ -1,19 +1,19 @@
 /// The permission card. Everything the model wrote sits verbatim inside a code area.
 namespace blocks
 
-/// Diff lines a card shows before "n lignes de plus".
+/// Diff lines a card shows before "n more lines".
 const PREVIEW: u64 = 20
 
 pub fn permission_title(tool: str) -> str {
     match act(tool) {
-        .Command => "Exécuter une commande"
-        .Write => "Écrire un fichier"
-        .Edit => "Modifier un fichier"
-        .Read => "Lire un fichier"
-        .Search => "Chercher dans des fichiers"
-        .List => "Explorer un dossier"
-        .Web => "Accéder au web"
-        .Todo | .Other => "Utiliser un outil"
+        .Command => "Run a command"
+        .Write => "Write a file"
+        .Edit => "Edit a file"
+        .Read => "Read a file"
+        .Search => "Search files"
+        .List => "Browse a folder"
+        .Web => "Access the web"
+        .Todo | .Other => "Use a tool"
     }
 }
 
@@ -79,20 +79,20 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
         }
         v.col("t", ui.Box {}) { mut v =>
             say(mut v, "a", permission_title(ask.tool), p.fg, 14.5, ui.FACE_SEMIBOLD)
-            say(mut v, "b", "L’agent demande votre autorisation · ${one_line(ask.tool, 40)}", p.muted_fg, 12.0, ui.FACE_REGULAR)
+            say(mut v, "b", "The agent is asking for your permission · ${one_line(ask.tool, 40)}", p.muted_fg, 12.0, ui.FACE_REGULAR)
         }
     }
-    if ask.outside { warning(mut v, "w", p, "Touche à un fichier protégé ou hors du projet") }
+    if ask.outside { warning(mut v, "w", p, "Touches a protected file or one outside the project") }
     if !ask.reason.trim().is_empty() {
         let st = v.style(ui.Style { color: .Some(p.muted_fg), font: ui.Font { size_pt: 13.0, line_height: 20.0 } })
-        v.text("why", "Motif annoncé par l’agent : ${flat_reason(ask.reason)}", st)
+        v.text("why", "Reason given by the agent: ${flat_reason(ask.reason)}", st)
     }
-    let shown = field(mut v, "cmd", p, "Commande", got.command, inner)
-    if field(mut v, "path", p, "Fichier", got.path, inner) { shown = true }
-    if field(mut v, "pattern", p, "Recherche", got.pattern, inner) { shown = true }
+    let shown = field(mut v, "cmd", p, "Command", got.command, inner)
+    if field(mut v, "path", p, "File", got.path, inner) { shown = true }
+    if field(mut v, "pattern", p, "Search", got.pattern, inner) { shown = true }
     if field(mut v, "options", p, "Options", got.options, inner) { shown = true }
     if ask.target != got.path {
-        let _ = field(mut v, "target", p, if kind is .Command { "Dossier d’exécution" } else { "Chemin réel" }, ask.target, inner)
+        let _ = field(mut v, "target", p, if kind is .Command { "Working directory" } else { "Resolved path" }, ask.target, inner)
     }
     let all = "ask/${ask.request}/all"
     let open = c.open.contains(all)
@@ -120,20 +120,20 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
         shown = true
     }
     if open || hidden > 0 {
-        let label = if open { "Réduire l’aperçu" } else if hidden == 1 { "1 ligne de plus" } else { "$hidden lignes de plus" }
+        let label = if open { "Collapse preview" } else if hidden == 1 { "1 more line" } else { "$hidden more lines" }
         fold_row(mut v, 0, p, open, label, p.muted_fg, "", .ToggleFold(all.clone()))
     }
     // Nothing the tool will receive may stay unseen: shown at once when the fields above do not
     // account for all of it, one click away otherwise.
     let raw = "ask/${ask.request}/raw"
     let unfold = got.extra || !shown || cut
-    if !unfold { fold_row(mut v, 1, p, c.open.contains(raw), "Paramètres complets", p.muted_fg, "", .ToggleFold(raw.clone())) }
-    if unfold || c.open.contains(raw) { plain_area(mut v, "raw", p, "Paramètres complets", visible_strict(ask.input), inner, p.fg, false) }
+    if !unfold { fold_row(mut v, 1, p, c.open.contains(raw), "Full parameters", p.muted_fg, "", .ToggleFold(raw.clone())) }
+    if unfold || c.open.contains(raw) { plain_area(mut v, "raw", p, "Full parameters", visible_strict(ask.input), inner, p.fg, false) }
     v.row("b", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
-        button(mut v, "no", "Refuser", p, .Ghost, .Answer { request: ask.request.clone(), allow: false, always: false })
+        button(mut v, "no", "Deny", p, .Ghost, .Answer { request: ask.request.clone(), allow: false, always: false })
         // The engines ask again every time for an outside target; and a change that is not
         // shown whole is not one to approve in advance.
-        if !ask.outside && !cut { button(mut v, "always", "Toujours autoriser", p, .Outline, .Answer { request: ask.request.clone(), allow: true, always: true }) }
-        button(mut v, "yes", "Autoriser", p, .Ink, .Answer { request: ask.request.clone(), allow: true, always: false })
+        if !ask.outside && !cut { button(mut v, "always", "Always allow", p, .Outline, .Answer { request: ask.request.clone(), allow: true, always: true }) }
+        button(mut v, "yes", "Allow", p, .Ink, .Answer { request: ask.request.clone(), allow: true, always: false })
     }
 }

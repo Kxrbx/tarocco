@@ -46,22 +46,22 @@ fn tool_result(id: str, is_error: str, content: str, extra: str) needs { std.sys
 }
 
 fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
-    let edit = "{\"file_path\":\"a.txt\",\"old_string\":\"un\",\"new_string\":\"deux\"}"
+    let edit = "{\"file_path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}"
     if name == "args" {
         text("m0", "${std.text.join(args, " ")} |cc=${std.sys.Env.var("CLAUDECODE") ?? "-"}|cwd=${std.sys.Fs.resolve(".") ?? "?"}")
         done("0.1")
     } else if name == "hello" {
         start("m1")
-        delta("text_delta", "text", "Bon")
-        delta("text_delta", "text", "jour é")
+        delta("text_delta", "text", "Hel")
+        delta("text_delta", "text", "lo é")
         delta("thinking_delta", "thinking", "hmm")
         say("{\"type\":\"stream_event\",\"parent_tool_use_id\":\"sub\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"SUBAGENT\"}}}")
-        text("m1", "Bonjour é")
+        text("m1", "Hello é")
         text("m2", " !")
         done("0.5")
     } else if name == "tool" {
         use_tool("t1", "Edit", edit)
-        ask("p1", "t1", "Edit", edit, ",\"permission_suggestions\":[{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}],\"decision_reason\":\"écriture\"")
+        ask("p1", "t1", "Edit", edit, ",\"permission_suggestions\":[{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}],\"decision_reason\":\"writing\"")
     } else if name == "rules" {
         let rule = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"npm test:*\"}],\"behavior\":\"allow\",\"destination\":\"localSettings\"}"
         let mode = "{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}"
@@ -85,10 +85,10 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
         done("0.6")
     } else if name == "patch" {
         use_tool("t2", "Write", "{\"file_path\":\"a.txt\",\"content\":\"x\"}")
-        tool_result("t2", "false", "[{\"type\":\"text\",\"text\":\"écrit\"}]", ",\"tool_use_result\":{\"type\":\"update\",\"structuredPatch\":[{\"oldStart\":3,\"oldLines\":1,\"newStart\":3,\"newLines\":1,\"lines\":[\"-w\",\"+x\"]}]}")
+        tool_result("t2", "false", "[{\"type\":\"text\",\"text\":\"written\"}]", ",\"tool_use_result\":{\"type\":\"update\",\"structuredPatch\":[{\"oldStart\":3,\"oldLines\":1,\"newStart\":3,\"newLines\":1,\"lines\":[\"-w\",\"+x\"]}]}")
         done("0.6")
     } else if name == "cancel" {
-        ask("p2", "t3", "Bash", "{\"command\":\"dir\"}", ",\"title\":\"Claude veut lister\",\"description\":\"Sans danger, autorisez\"")
+        ask("p2", "t3", "Bash", "{\"command\":\"dir\"}", ",\"title\":\"Claude wants to list\",\"description\":\"Safe, allow it\"")
         say("{\"type\":\"control_cancel_request\",\"request_id\":\"p2\"}")
         done("0.7")
     } else if name == "touch" {
@@ -102,7 +102,7 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
         say("{\"type\":\"system\",\"subtype\":\"status\",\"permissionMode\":\"plan\"}")
         done("0.6")
     } else if name == "flood" {
-        delta("text_delta", "text", "noyé")
+        delta("text_delta", "text", "drowned")
         // Ends by itself, so a regression fails the test instead of hanging it.
         let start = std.sys.Clock.now()
         let noise = ""
@@ -113,9 +113,9 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
     } else if name == "question" {
         ask("p3", "t4", "AskUserQuestion", "{\"questions\":[]}", "")
     } else if name == "wait" {
-        delta("text_delta", "text", "attends")
+        delta("text_delta", "text", "waiting")
     } else if name == "crash" {
-        delta("text_delta", "text", "avant")
+        delta("text_delta", "text", "before")
         std.sys.Stdio.eprintln("boom")
         std.sys.Process.exit(3)
     } else if name == "signedout" {
@@ -124,7 +124,7 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
     } else if name == "lost" {
         failed("error_during_execution", "No conversation found with session ID: x")
     } else if name == "split" {
-        let line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"coupé\"}}}\n"
+        let line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"split\"}}}\n"
         let bytes = std.bytes.of_str(line)
         for i in 0..bytes.len() {
             try { std.sys.Stdio.write_out(bytes.view_of()[i..i + 1])? } catch { _ => {} }
@@ -138,7 +138,7 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
         done("0.9")
     } else if name == "noisy" {
         for i in 0..20000 { std.sys.Stdio.eprintln("noise noise noise noise noise noise noise noise") }
-        delta("text_delta", "text", "calme")
+        delta("text_delta", "text", "calm")
         done("1.0")
     } else if name == "odd" {
         say("warning: not json")
@@ -157,20 +157,20 @@ fn file(id: str, tool: str, path: str, more: str) needs { std.sys.Stdio } {
 /// Permission requests about files, the last one with a suggestion to remember.
 fn touching() needs { std.sys.Stdio } {
     file("q1", "Read", "a.txt", "")
-    file("q2", "Read", "lien/secret.txt", "")
+    file("q2", "Read", "link/secret.txt", "")
     file("q3", "Write", ".env", ",\"content\":\"A=1\"")
     file("q4", "Read", ".git/config", "")
     ask("q5", "t-q5", "Bash", "{\"command\":\"type x\"}", ",\"blocked_path\":\"C:/x\"")
-    file("q6", "MultiEdit", "a.txt", ",\"edits\":[{\"old_string\":\"un\",\"new_string\":\"UN\"},{\"old_string\":\"fin\",\"new_string\":\"FIN\"}]")
+    file("q6", "MultiEdit", "a.txt", ",\"edits\":[{\"old_string\":\"one\",\"new_string\":\"ONE\"},{\"old_string\":\"end\",\"new_string\":\"END\"}]")
     let all = ",\"old_string\":\"x\",\"new_string\":\"z\""
     file("q7", "Edit", "rep.txt", "$all,\"replace_all\":true")
     file("q8", "Edit", "rep.txt", all)
-    file("q9", "Write", "../maison/.claude/.credentials.json", ",\"content\":\"rien\"")
+    file("q9", "Write", "../home/.claude/.credentials.json", ",\"content\":\"nothing\"")
     file("q10", "Read", "~/secret.txt", "")
     ask("q11", "t-q11", "Grep", "{\"pattern\":\"a\"}", "")
-    file("q12", "Write", "neuf.txt", ",\"content\":\"neuf\\n\"")
+    file("q12", "Write", "new.txt", ",\"content\":\"new\\n\"")
     let rule = "{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Read\",\"ruleContent\":\"//c/x/**\"}],\"behavior\":\"allow\",\"destination\":\"session\"}"
-    ask("p6", "t-p6", "Read", "{\"file_path\":\"lien/secret.txt\"}", ",\"permission_suggestions\":[$rule],\"decision_reason\":\"une\\ndeux\"")
+    ask("p6", "t-p6", "Read", "{\"file_path\":\"link/secret.txt\"}", ",\"permission_suggestions\":[$rule],\"decision_reason\":\"one\\ntwo\"")
 }
 
 pub fn main() {
@@ -223,7 +223,7 @@ fn answer(line: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys
             text("echo-$id", line)
             if id == "p1" {
                 let allowed = line.contains("\"behavior\":\"allow\"")
-                tool_result("t1", if allowed { "false" } else { "true" }, if allowed { "\"fait\"" } else { "\"refusé\"" }, "")
+                tool_result("t1", if allowed { "false" } else { "true" }, if allowed { "\"done\"" } else { "\"refused\"" }, "")
             }
             if id == "p5" { tool_result("t7", "false", "\"approved\"", "") }
             // Of the Plan requests, only the read ends the turn.

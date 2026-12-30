@@ -30,6 +30,10 @@ pub struct Settings {
     projects: Vec<str>
     /// Project folders the user declared trusted, as resolved absolute paths.
     trusted: Vec<str>
+    /// Fingerprints of the project MCP servers the user approved.
+    approved_servers: Vec<str> = []
+    /// Names of the skills the user switched off.
+    skills_off: Vec<str> = []
 }
 
 /// Whether exactly this folder is trusted, once links are followed: trusting a parent says nothing
@@ -94,6 +98,9 @@ priv struct SettingsFile {
 @derive(std.Json)
 priv struct TrustFile { trusted: Vec<str> = [] }
 
+@derive(std.Json)
+priv struct ExtensionFile { approved_servers: Vec<str> = [], skills_off: Vec<str> = [] }
+
 /// Read apart too: an old or damaged mode means Manual, not a lost thread.
 @derive(std.Json)
 priv struct ModeFile { mode: str = "manual" }
@@ -148,7 +155,7 @@ priv fn set_aside(path: str) needs { std.sys.Fs } {
 priv fn store(dir: str, name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write("$dir\\$name", bytes)?
+        std.sys.Fs.write_atomic("$dir\\$name", bytes.view_of())?
         true
     } catch {
         _ => false
@@ -182,6 +189,8 @@ pub fn load_settings() -> tools.Settings needs { std.sys.Fs, std.sys.Env } {
         }
     }
     let trust: TrustFile = try { std.json.decode(text)? } catch { _ => TrustFile {} }
+    // Damaged: every project server asks again.
+    let more: ExtensionFile = try { std.json.decode(text)? } catch { _ => ExtensionFile {} }
     Settings {
         provider: provider_from(file.provider)
         model: file.model.clone()
@@ -190,6 +199,8 @@ pub fn load_settings() -> tools.Settings needs { std.sys.Fs, std.sys.Env } {
         gateway_url: if file.gateway_url == "" { DEFAULT_GATEWAY } else { file.gateway_url.clone() }
         projects: file.projects.clone()
         trusted: trust.trusted.clone()
+        approved_servers: more.approved_servers.clone()
+        skills_off: more.skills_off.clone()
     }
 }
 
@@ -204,7 +215,9 @@ pub fn save_settings(s: tools.Settings) -> bool needs { std.sys.Fs, std.sys.Env 
         projects: s.projects.clone()
     }
     let trust = TrustFile { trusted: s.trusted.clone() }
-    store(dir, "settings.json", bytes_of(merged(std.json.encode(file), std.json.encode(trust))))
+    let more = ExtensionFile { approved_servers: s.approved_servers.clone(), skills_off: s.skills_off.clone() }
+    let text = merged(merged(std.json.encode(file), std.json.encode(trust)), std.json.encode(more))
+    store(dir, "settings.json", bytes_of(text))
 }
 
 /// A thread id becomes a file name: letters, digits, `-` and `_` only.
@@ -333,10 +346,10 @@ pub fn save_thread(t: tools.Thread) -> bool needs { std.sys.Fs, std.sys.Env } {
     store("$dir\\threads", "${t.id}.json", bytes_of(merged(std.json.encode(file), std.json.encode(mode))))
 }
 
-/// Keys are encrypted for the Windows user (DPAPI) and never written in clear.
-pub fn load_key(p: contract.Provider) -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+/// A DPAPI file of the data folder; "" when it is absent. One that cannot be read is set aside.
+priv fn unseal(name: str) -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
     let dir = store_dir() ?? return ""
-    let path = "$dir\\key-${provider_name(p)}.bin"
+    let path = "$dir\\$name"
     let sealed = try { std.sys.Fs.read(path)? } catch { _ => return "" }
     let buf: Vec<u8> = Vec.filled(sealed.len() + 1024, 0)
     let n = Dpapi.crypt(sealed.view_of(), mut buf, 1)
@@ -347,11 +360,10 @@ pub fn load_key(p: contract.Provider) -> str needs { std.sys.Fs, std.sys.Env, to
     std.text.from_utf8_lossy(buf.view_of()[0..n])
 }
 
-/// An empty key removes the saved one.
-pub fn save_key(p: contract.Provider, key: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+/// Writes `text` encrypted for the Windows user; an empty text removes the file.
+priv fn seal(name: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
     let dir = store_dir() ?? return false
-    let name = "key-${provider_name(p)}.bin"
-    if key == "" {
+    if text == "" {
         return try {
             if std.sys.Fs.exists("$dir\\$name")? { std.sys.Fs.remove("$dir\\$name")? }
             true
@@ -359,9 +371,25 @@ pub fn save_key(p: contract.Provider, key: str) -> bool needs { std.sys.Fs, std.
             _ => false
         }
     }
-    let buf: Vec<u8> = Vec.filled(key.len() + 4096, 0)
-    let n = Dpapi.crypt(std.bytes.of_str(key), mut buf, 0)
+    let buf: Vec<u8> = Vec.filled(text.len() + 4096, 0)
+    let n = Dpapi.crypt(std.bytes.of_str(text), mut buf, 0)
     if n == 0 { return false }
     buf.truncate(n)
     store(dir, name, buf)
 }
+
+/// Keys are never written in clear.
+pub fn load_key(p: contract.Provider) -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    unseal("key-${provider_name(p)}.bin")
+}
+
+/// An empty key removes the saved one.
+pub fn save_key(p: contract.Provider, key: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
+    seal("key-${provider_name(p)}.bin", key)
+}
+
+/// The user's MCP servers as one JSON text, "" when none. Encrypted like the keys: it holds the
+/// tokens of their `env` and `headers`.
+pub fn load_servers() -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } { unseal("servers.bin") }
+
+pub fn save_servers(text: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } { seal("servers.bin", text) }

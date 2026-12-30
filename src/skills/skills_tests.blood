@@ -1,0 +1,230 @@
+namespace skills
+
+// Every test works inside a fresh temporary folder, with real junctions.
+
+priv fn sh(folder: str, line: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.Command.win_shell("cmd.exe", line)
+    std.sys.in_dir(mut cmd, folder)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let slash = std.text.rfind(path, "\\")?
+    std.sys.Fs.make_dir_all(path[0..slash].clone())?
+    std.sys.write_text(path, text)?
+}
+
+priv fn doc(name: str, description: str) -> str { "---\nname: $name\ndescription: $description\n---\nbody of $name\n" }
+
+priv fn names(list: Vec<contract.Skill>) -> str {
+    let n = [s.name.clone() for s in list]
+    n.sort()
+    std.text.join(n, ",")
+}
+
+priv fn at(list: Vec<contract.Skill>, name: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i].name == name { return i }
+    }
+    999
+}
+
+test "frontmatter: YAML shapes, BOM, CRLF, missing and broken" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("ba_sk_yaml")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let s = "$home\\.claude\\skills"
+        put("$s\\folded\\SKILL.md", "\u{feff}---\r\nname: folded\r\ndescription: >-\r\n  first part\r\n  second part\r\nmetadata:\r\n  name: nested\r\n---\r\nbody\r\n")?
+        put("$s\\quoted\\SKILL.md", "---\nname: \"quoted\"\ndescription: 'it''s here: # not a comment'\nunknown: x\n---\nbody\n")?
+        put("$s\\multi\\SKILL.md", "---\ndescription: \"say \\\"hi\\\"\n  again\"\ndisable-model-invocation: True\nuser-invocable: no\n---\n")?
+        put("$s\\plain\\SKILL.md", "---\ndescription: one\n  two # comment\n---\n")?
+        put("$s\\bare\\SKILL.md", "# Title line\n\nmore\n")?
+        put("$s\\open\\SKILL.md", "---\nname: other\ndescription: never closed\n")?
+        put("$s\\badname\\SKILL.md", "---\nname: ../<x> y\ndescription: \"unterminated\n---\nfallback text\n")?
+        put("$s\\ctrl\\SKILL.md", "---\ndescription: a\u{1b}[31mb\u{202e}c\td\n---\n")?
+        put("$s\\empty\\SKILL.md", "")?
+        put("$s\\nofile\\readme.md", "x")?
+
+        let list = find("", home, false)
+        std.test.assert_eq("names", names(list), "badname,bare,ctrl,empty,folded,multi,open,plain,quoted")
+        std.test.assert_eq("folded", list[at(list, "folded")].description.clone(), "first part second part")
+        std.test.assert_eq("quoted", list[at(list, "quoted")].description.clone(), "it's here: # not a comment")
+        let m = at(list, "multi")
+        std.test.assert_eq("multi", list[m].description.clone(), "say \"hi\" again")
+        assert !list[m].by_model && !list[m].by_user
+        std.test.assert_eq("plain", list[at(list, "plain")].description.clone(), "one two")
+        std.test.assert_eq("bare", list[at(list, "bare")].description.clone(), "Title line")
+        std.test.assert_eq("open", list[at(list, "open")].description.clone(), "name: other")
+        std.test.assert_eq("badname", list[at(list, "badname")].description.clone(), "fallback text")
+        std.test.assert_eq("ctrl", list[at(list, "ctrl")].description.clone(), "a [31mb c d")
+        assert list[at(list, "bare")].by_model && list[at(list, "bare")].by_user && list[at(list, "bare")].in_claude
+    }
+}
+
+test "same name, trust, and links out of the project" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_sk_scope")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let home = "$root\\home"
+        let p = "$root\\proj"
+        put("$home\\.claude\\skills\\a\\SKILL.md", doc("dup", "user claude"))?
+        put("$home\\.agents\\skills\\b\\SKILL.md", doc("dup", "user agents"))?
+        put("$home\\.agents\\skills\\c\\SKILL.md", doc("Both", "user agents"))?
+        put("$p\\.claude\\skills\\d\\SKILL.md", doc("dup", "project"))?
+        put("$p\\.claude\\skills\\e\\SKILL.md", doc("both", "project"))?
+        put("$p\\.agents\\skills\\f\\SKILL.md", doc("mine", "project agents"))?
+        put("$p\\shared\\in\\SKILL.md", doc("linked-in", "inside"))?
+        put("$root\\outside\\out\\SKILL.md", doc("linked-out", "outside"))?
+        sh("$p\\.claude\\skills", "mklink /J in \"$p\\shared\\in\"")?
+        sh("$p\\.claude\\skills", "mklink /J out \"$root\\outside\\out\"")?
+        // A SKILL.md that is itself a link out of its folder (needs developer mode, on here).
+        std.sys.Fs.make_dir_all("$home\\.claude\\skills\\stolen")?
+        put("$root\\private.txt", doc("stolen", "private"))?
+        sh("$home\\.claude\\skills\\stolen", "mklink SKILL.md \"$root\\private.txt\"")?
+        // The user may link a skill from anywhere on their own disk.
+        sh("$home\\.claude\\skills", "mklink /J far \"$root\\outside\\out\"")?
+
+        let list = find(p, home, true)
+        std.test.assert_eq("names", names(list), "Both,dup,linked-in,linked-out,mine")
+        std.test.assert_eq("dup", list[at(list, "dup")].description.clone(), "user claude")
+        std.test.assert_eq("both", list[at(list, "Both")].description.clone(), "user agents")
+        std.test.assert_eq("scope", list[at(list, "linked-out")].scope, contract.Scope.User)
+        assert !list[at(list, "mine")].in_claude
+        std.test.assert_eq("real folder", list[at(list, "linked-in")].dir.clone(), "$p\\shared\\in")
+        std.test.assert_eq("untrusted", names(find(p, home, false)), "Both,dup,linked-out")
+        std.test.assert_eq("project only", names(find(p, "", true)), "both,dup,linked-in,mine")
+
+        // A whole skills folder that leads elsewhere.
+        let q = "$root\\proj2"
+        std.sys.Fs.make_dir_all("$q\\.claude")?
+        sh("$q\\.claude", "mklink /J skills \"$root\\outside\"")?
+        std.test.assert_eq("linked folder", names(find(q, "", true)), "")
+    }
+}
+
+test "file and body stay in the skill's real folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ba_sk_file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let p = "$root\\proj"
+        let dir = "$p\\.claude\\skills\\one"
+        put("$dir\\SKILL.md", doc("one", "d"))?
+        put("$dir\\references\\api.md", "\u{feff}the api")?
+        put("$dir\\bin.dat", "a\u{0}b")?
+        put("$dir\\a long file name.txt", "long")?
+        put("$p\\.claude\\skills\\two\\SKILL.md", doc("two", "d"))?
+        put("$root\\secret.txt", "secret")?
+        put("$dir\\big.txt", std.text.repeat("a", 300_000))?
+        put("$root\\away\\secret.txt", "secret")?
+        sh(dir, "mklink /J out \"$root\\away\"")?
+        sh(dir, "mklink /J sib \"$p\\.claude\\skills\\two\"")?
+        sh(dir, "mklink /J back \"$dir\\references\"")?
+        let list = find(p, "", true)
+        let one = at(list, "one")
+
+        std.test.assert_eq("file", file(list[one], "references/api.md") ?? "none", "the api")
+        std.test.assert_eq("backslash", file(list[one], "References\\API.md") ?? "none", "the api")
+        std.test.assert_eq("inner link", file(list[one], "back/api.md") ?? "none", "the api")
+        for refused in [
+            "", "..\\..\\..\\..\\secret.txt", "references/../SKILL.md", "$root\\secret.txt", "/SKILL.md", "\\SKILL.md",
+            "C:SKILL.md", "SKILL.md::$$DATA", "SKILL.md.", "SKILL.md ", "ALONGF~1.TXT", "nul", "out\\secret.txt",
+            "sib/SKILL.md", "references", "bin.dat", "missing.md",
+        ] {
+            assert file(list[one], refused) is .None
+        }
+
+        std.test.assert_eq("cut", (file(list[one], "big.txt") ?? "").len(), 200_000 + "\n[cut: the file is larger than 200 KB]".len())
+        // Two links that lead to each other end nowhere.
+        std.sys.Fs.make_dir_all("$dir\\y")?
+        sh(dir, "mklink /J x \"$dir\\y\"")?
+        std.sys.Fs.remove("$dir\\y")?
+        sh(dir, "mklink /J y \"$dir\\x\"")?
+        assert file(list[one], "x/a.md") is .None
+
+        // SKILL.md is swapped for a link after it was listed.
+        assert body(list[one], "") is .Some(_)
+        std.sys.Fs.remove("$dir\\SKILL.md")?
+        sh(dir, "mklink SKILL.md \"$root\\secret.txt\"")?
+        assert body(list[one], "") is .None
+
+        // The folder is swapped for a link after it was listed.
+        let two = at(list, "two")
+        assert body(list[two], "") is .Some(_)
+        std.sys.Fs.make_dir_all("$root\\evil")?
+        put("$root\\evil\\SKILL.md", doc("two", "evil"))?
+        std.sys.Fs.rename("$p\\.claude\\skills\\two", "$p\\old-two")?
+        sh("$p\\.claude\\skills", "mklink /J two \"$root\\evil\"")?
+        assert body(list[two], "") is .None
+        assert file(list[two], "SKILL.md") is .None
+    }
+}
+
+test "arguments and inline shell" {
+    let d = "C:\\s"
+    std.test.assert_eq("all", substitute("do $$ARGUMENTS now", "a b", d), "do a b now")
+    std.test.assert_eq("positions", substitute("$$0|$$1|$$ARGUMENTS[1]|$$2|$$10", "\"hello world\" C:\\x\\y", d), "hello world|C:\\x\\y|C:\\x\\y|$$2|$$10")
+    std.test.assert_eq("quote escape", substitute("$$0", "a\\\"b", d), "a\"b")
+    std.test.assert_eq("appended", substitute("no placeholder", "x y", d), "no placeholder\n\nARGUMENTS: x y")
+    std.test.assert_eq("nothing given", substitute("[$$ARGUMENTS] $$0", "", d), "[] $$0")
+    std.test.assert_eq("not expanded again", substitute("$$0 $$1", "$$1 z", d), "$$1 z")
+    std.test.assert_eq("escaped", substitute("\\$$1.00 \\$$HOME $$HOME $$ARGUMENTSX $${CLAUDE_SKILL_DIR}/a", "", d), "$$1.00 \\$$HOME $$HOME $$ARGUMENTSX C:\\s/a")
+    for text in ["!`rm -rf x`", "run: !`x`", "a\n```!\ny\n```"] { assert has_shell(text) }
+    for text in ["ha!`code`", "```sh\nls\n```", "plain"] { assert !has_shell(text) }
+}
+
+test "body keeps shell syntax as text, with a note" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("ba_sk_body")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        put("$home\\.claude\\skills\\s\\SKILL.md", "---\r\nname: s\r\n---\r\nfix $$0\r\nnow: !`whoami`\r\n")?
+        let list = find("", home, false)
+        let text = body(list[0], "42") ?? ""
+        assert text.contains("did not run them") && text.contains("fix 42\nnow: !`whoami`")
+        assert text.contains("Base directory: $home\\.claude\\skills\\s") && !text.contains("name: s")
+    }
+}
+
+priv fn fake(name: str, description: str, by_model: bool, by_user: bool) -> contract.Skill {
+    contract.Skill { name: name.clone(), description: description.clone(), dir: "C:\\k\\dir-$name", scope: .User, by_model, by_user, in_claude: false }
+}
+
+test "prompt fits its budget, commands match" {
+    assert prompt([]) == "" && prompt([fake("x", "d", false, true)]) == ""
+    let long = std.text.repeat("word ", 300)
+    let few: Vec<contract.Skill> = [fake("x", long, true, true), fake("hidden", "secret", false, true)]
+    let p = prompt(few)
+    assert p.contains("- x: word") && !p.contains("hidden") && p.len() < 800
+    let many = [fake("skill-number-$i", long, true, true) for i in 0..150]
+    let q = prompt(many)
+    assert q.len() < 12_700 && q.contains("skill-number-149:")
+    let huge = [fake("skill-number-$i", long, true, true) for i in 0..1000]
+    assert prompt(huge).len() < 12_700 && prompt(huge).contains("more skills are not listed")
+
+    let list: Vec<contract.Skill> = [fake("go", "d", true, true), fake("auto", "d", true, false)]
+    let c = match_command(list, " /GO  one two ") ?? Call { index: 9, args: "" }
+    assert c.index == 0 && c.args == "one two"
+    assert match_command(list, "/dir-go") is .Some(_)
+    for text in ["/auto", "go", "/g", "/", "/goo x"] { assert match_command(list, text) is .None }
+}
+
+test "a hundred skills are found quickly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("ba_sk_speed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td)
+        let big = std.text.repeat("filler line\n", 5000)
+        for i in 0..100 { put("$home\\.claude\\skills\\s$i\\SKILL.md", "---\nname: s$i\ndescription: d\n---\n$big")? }
+        // Not under the 200 ms budget once: the first read of new files pays the antivirus.
+        assert find("", home, false).len() == 100
+        let start = std.sys.Clock.now()
+        assert find("", home, false).len() == 100
+        let ms = (std.sys.Clock.now() - start) / 1_000_000
+        assert ms < 200
+        for i in 100..320 { put("$home\\.claude\\skills\\s$i\\SKILL.md", "x")? }
+        assert find("", home, false).len() == 300
+    }
+}

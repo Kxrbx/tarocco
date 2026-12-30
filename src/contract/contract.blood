@@ -59,6 +59,55 @@ pub struct Message {
     parts: Vec<contract.Part>
 }
 
+/// Where a server or a skill was declared. `Project` content is written by whoever wrote the project.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    User
+    Project
+}
+
+pub struct Pair {
+    name: str
+    /// May be a secret: never in an Event, a log, an error text or a command line.
+    value: str
+}
+
+pub enum Link {
+    Stdio { command: str, args: Vec<str>, env: Vec<contract.Pair> }
+    Http { url: str, headers: Vec<contract.Pair> }
+}
+
+/// One MCP server.
+pub struct Server {
+    name: str
+    link: contract.Link
+    enabled: bool
+    scope: contract.Scope
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerState {
+    Starting
+    Ready
+    Failed
+    Stopped
+}
+
+/// One skill folder holding a SKILL.md.
+pub struct Skill {
+    name: str
+    description: str
+    /// Real absolute folder, links followed.
+    dir: str
+    scope: contract.Scope
+    /// The model may load it by itself.
+    by_model: bool
+    /// The user may call it with `/name`.
+    by_user: bool
+    /// The Claude CLI finds it by itself.
+    in_claude: bool
+}
+
 /// Everything an engine needs to run one thread.
 pub struct Job {
     provider: contract.Provider
@@ -73,6 +122,10 @@ pub struct Job {
     /// Empty for Claude. Never log it, never put it in an Event or an error text.
     key: str
     history: Vec<contract.Message>
+    /// Only servers that are enabled and, for `Project` ones, approved by the user.
+    servers: Vec<contract.Server> = []
+    /// Project skills are listed only for a trusted project.
+    skills: Vec<contract.Skill> = []
 }
 
 /// Window to engine.
@@ -111,6 +164,8 @@ pub enum Event {
     /// The engine changed the permission mode itself; the picker must follow.
     ModeChanged(contract.Mode)
     SignedOut(contract.Provider)
+    /// An MCP server changed state; `error` is short, in English, without any secret.
+    Server { name: str, state: contract.ServerState, tools: u64, error: str }
     /// End of a turn; `error` is "" on success. The engine then waits for the next command.
     TurnEnd { error: str }
 }

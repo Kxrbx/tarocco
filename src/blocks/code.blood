@@ -177,9 +177,9 @@ fn code_block(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, lang: str, cod
     v.col_ix(ix, ui.Box { style: frame }) { mut v =>
         let head = boxed(mut v, ui.Color.mix_srgb(p.code_bg, p.muted, 0.8), 0.0)
         v.row("h", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 6.0 }, style: head }) { mut v =>
-            say(mut v, "l", if lang.is_empty() { "texte" } else { lang }, p.muted_fg, 12.0, ui.FACE_MEDIUM)
+            say(mut v, "l", if lang.is_empty() { "text" } else { lang }, p.muted_fg, 12.0, ui.FACE_MEDIUM)
             v.spacer("s", .Fill, .Fixed { pt: 1.0 })
-            button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(code.clone()))
+            button(mut v, "c", "Copy", p, .Ghost, blocks.Msg.Copy(code.clone()))
         }
         v.col("b", ui.Box { h: .Fixed { pt: rows.len().to_f32() * MONO_LINE + 20.0 } }) { mut v =>
             v.describe_label(code)
@@ -187,7 +187,7 @@ fn code_block(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, lang: str, cod
         }
         if hidden > 0 {
             v.row("n", ui.Box { pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
-                say(mut v, "t", "… $hidden lignes masquées : « Copier » donne le bloc complet", p.muted_fg, 12.0, ui.FACE_REGULAR)
+                say(mut v, "t", "… $hidden lines hidden: use Copy for the full block", p.muted_fg, 12.0, ui.FACE_REGULAR)
             }
         }
     }
@@ -198,7 +198,7 @@ fn plain_area(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: str, t
     plain_area_copy(mut v, key, p, title, text, if copy { text } else { "" }, width, tint)
 }
 
-/// `plain_area` whose "Copier" button gives `full` (no button when it is empty).
+/// `plain_area` whose "Copy" button gives `full` (no button when it is empty).
 fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: str, text: str, full: str, width: f32, tint: ui.Color) {
     let adv = mono_advance(mut v, 12.0)
     let rows: Vec<Vec<blocks.Piece>> = []
@@ -216,7 +216,7 @@ fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: s
         paint_rows(mut v, p, rows, 14.0, top, adv, 12.0, .Some(tint))
         if !full.is_empty() {
             v.row("cp", ui.Box { h: .Fixed { pt: 28.0 }, justify: .End, align: .Center, pad: ui.Insets { right: 6.0 } }) { mut v =>
-                button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(full.clone()))
+                button(mut v, "c", "Copy", p, .Ghost, blocks.Msg.Copy(full.clone()))
             }
         }
     }
@@ -229,7 +229,7 @@ pub fn cap_output(text: str, head: u64, tail: u64) -> (str, u64, str) {
     for line in lines {
         if line.len() > 600 {
             let short = line[0..line.floor_char_boundary(600)].clone()
-            short.push(" … (ligne tronquée)")
+            short.push(" … (line truncated)")
             clip.push(move short)
         } else {
             clip.push(line.clone())

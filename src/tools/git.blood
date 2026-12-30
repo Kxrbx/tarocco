@@ -35,7 +35,7 @@ priv fn fields(bytes: [u8]) -> Vec<str> {
 }
 
 priv fn refused(why: str) -> Result<Repo, str> {
-    .Err("Diff désactivé : la configuration git de ce projet ne peut pas être neutralisée ($why).")
+    .Err("Diff disabled: this project's git configuration could not be neutralised ($why).")
 }
 
 /// Stat without following: nothing is reached through a link before `resolve` has seen it.
@@ -84,8 +84,8 @@ priv fn pointer(path: str, lead: str) -> Option<str> needs { std.sys.Fs } {
 /// undo it. git itself lists it, so that the files read are the ones it will read later; without
 /// includes, so that nothing the configuration names is opened.
 priv fn overrides(repo: Repo) -> Result<Vec<str>, str> needs { std.sys.Process } {
-    let listed = git(repo, repo.root, ["config", "--no-includes", "--show-scope", "-z", "--list"]) ?? return .Err("illisible")
-    if exit_code(listed) != 0 { return .Err("illisible") }
+    let listed = git(repo, repo.root, ["config", "--no-includes", "--show-scope", "-z", "--list"]) ?? return .Err("unreadable")
+    if exit_code(listed) != 0 { return .Err("unreadable") }
     let bytes = listed.stdout.view_of()
     let off: Vec<str> = []
     let start: u64 = 0
@@ -97,7 +97,7 @@ priv fn overrides(repo: Repo) -> Result<Vec<str>, str> needs { std.sys.Process }
         let from = start
         start = end + 1
         if at_scope {
-            let scope = try { std.text.from_utf8_slice(bytes[from..end])? } catch { _ => return .Err("illisible") }
+            let scope = try { std.text.from_utf8_slice(bytes[from..end])? } catch { _ => return .Err("unreadable") }
             theirs = scope != "system" && scope != "global" && scope != "command"
             at_scope = false
             continue
@@ -106,18 +106,18 @@ priv fn overrides(repo: Repo) -> Result<Vec<str>, str> needs { std.sys.Process }
         if !theirs { continue }
         let stop = from
         while stop < end && bytes[stop] != '\n' { stop += 1 }
-        let key = try { std.text.from_utf8_slice(bytes[from..stop])? } catch { _ => return .Err("un nom n'est pas en UTF-8") }
-        if key.starts_with("include.") || key.starts_with("includeif.") { return .Err("elle inclut un autre fichier") }
+        let key = try { std.text.from_utf8_slice(bytes[from..stop])? } catch { _ => return .Err("a name is not in UTF-8") }
+        if key.starts_with("include.") || key.starts_with("includeif.") { return .Err("it includes another file") }
         // Paths git would open, possibly on a network server: point them at nothing.
         if key == "core.attributesfile" || key == "core.excludesfile" || key == "diff.orderfile" { off.push("$key=NUL") }
         if !key.starts_with("filter.") && !key.starts_with("hook.") { continue }
-        let first = try { std.text.find(key, ".")? } catch { _ => return .Err("illisible") }
-        let last = try { std.text.rfind(key, ".")? } catch { _ => return .Err("illisible") }
+        let first = try { std.text.find(key, ".")? } catch { _ => return .Err("unreadable") }
+        let last = try { std.text.rfind(key, ".")? } catch { _ => return .Err("unreadable") }
         if last == first { continue }
         // `-c` splits at the first `=` and cannot name an empty driver.
-        if last == first + 1 { return .Err("un filtre ou un hook a un nom vide") }
+        if last == first + 1 { return .Err("a filter or hook has an empty name") }
         let name = key[first + 1..last].clone()
-        if name.contains("=") || name.contains("\n") { return .Err("un filtre ou un hook a un nom impossible à désactiver") }
+        if name.contains("=") || name.contains("\n") { return .Err("a filter or hook has a name that cannot be disabled") }
         if key.starts_with("filter.") {
             for setting in ["clean=", "smudge=", "process=", "required=false"] { off.push("filter.$name.$setting") }
         } else {
@@ -139,31 +139,31 @@ priv fn open_repo(cwd: str) -> Result<Repo, str> needs { std.sys.Fs, std.sys.Pro
         if root.ends_with(":") { root.push("\\") }
         if root.len() < 3 { return .Err("") }
     }
-    let dot = resolve(root, ".git") ?? return refused("son dossier .git mène à un emplacement refusé")
+    let dot = resolve(root, ".git") ?? return refused("its .git folder leads to a refused location")
     let git_dir = dot.path.clone()
     if try { std.sys.Fs.stat(git_dir)?.kind is .File } catch { _ => false } {
-        let to = pointer(git_dir, "gitdir: ") ?? return refused("fichier .git illisible")
-        let real = resolve(root, to) ?? return refused("le dépôt est à un emplacement refusé")
+        let to = pointer(git_dir, "gitdir: ") ?? return refused("unreadable .git file")
+        let real = resolve(root, to) ?? return refused("the repository is at a refused location")
         git_dir = real.path.clone()
     }
     let common = git_dir.clone()
     if present("$git_dir\\commondir") {
         // Links are followed, and vetted, before the file is read.
-        let file = resolve(git_dir, "commondir") ?? return refused("un lien mène à un emplacement refusé")
-        let to = pointer(file.path, "") ?? return refused("fichier commondir illisible")
-        let real = resolve(git_dir, to) ?? return refused("le dépôt est à un emplacement refusé")
+        let file = resolve(git_dir, "commondir") ?? return refused("a link leads to a refused location")
+        let to = pointer(file.path, "") ?? return refused("unreadable commondir file")
+        let real = resolve(git_dir, to) ?? return refused("the repository is at a refused location")
         common = real.path.clone()
     }
     // A link to a network server inside the repository would send the user's credentials there.
     for dir in [git_dir.clone(), common.clone()] {
         for name in ["config", "config.worktree", "HEAD", "index", "info\\attributes", "info\\exclude", "objects\\info\\alternates", "objects\\pack", "refs", "packed-refs"] {
-            if resolve(dir, name) is .None { return refused("un lien mène à un emplacement refusé") }
+            if resolve(dir, name) is .None { return refused("a link leads to a refused location") }
         }
     }
     let alternates = "$common\\objects\\info\\alternates"
     // Any line at all: what git makes of spaces or quotes there is not ours to guess.
     if present(alternates) && try { std.sys.Fs.read_text(alternates)?.replace("\r", "").replace("\n", "") != "" } catch { _ => true } {
-        return refused("elle emprunte les objets d'un autre dépôt")
+        return refused("it borrows objects from another repository")
     }
     let repo = Repo { root, cwd: here, options: [
         "--no-pager", "--no-lazy-fetch", "--no-optional-locks", "--literal-pathspecs",
@@ -339,37 +339,37 @@ priv fn keep_lf(path: str) -> bool needs { std.sys.Fs } {
 pub fn revert_hunk(cwd: str, file: str, hunk: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let repo = match open_repo(cwd) {
         .Ok(r) => r
-        .Err(why) => return if why == "" { "Ce dossier n'est pas un dépôt git utilisable." } else { why.clone() }
+        .Err(why) => return if why == "" { "This folder is not a usable git repository." } else { why.clone() }
     }
-    let t = own_file(cwd, file) ?? return "Chemin refusé : ce n'est pas un fichier du projet."
-    let diff_out = tracked_diff(repo, t.rel) ?? return "git n'a pas pu calculer les changements."
-    if exit_code(diff_out) != 0 { return "git n'a pas pu calculer les changements." }
+    let t = own_file(cwd, file) ?? return "Refused path: not a file of the project."
+    let diff_out = tracked_diff(repo, t.rel) ?? return "Git could not compute the changes."
+    if exit_code(diff_out) != 0 { return "Git could not compute the changes." }
     let bytes = diff_out.stdout.view_of()
     if bytes.len() == 0 {
-        if !untracked(repo, t.rel).contains(t.rel) { return "Aucune modification à annuler dans ce fichier." }
-        if hunk != 0 { return "Ce bloc n'existe plus." }
-        if !keep_copy(t.path) { return "Impossible de sauvegarder le fichier avant de le supprimer." }
-        try { std.sys.Fs.remove(t.path)? } catch { _ => return "Impossible de supprimer le fichier." }
+        if !untracked(repo, t.rel).contains(t.rel) { return "No changes to revert in this file." }
+        if hunk != 0 { return "This hunk no longer exists." }
+        if !keep_copy(t.path) { return "Cannot back up the file before deleting it." }
+        try { std.sys.Fs.remove(t.path)? } catch { _ => return "Cannot delete the file." }
         return ""
     }
-    if line_starts(bytes, "diff --git ").len() != 1 { return "Ce changement ne peut pas être annulé bloc par bloc." }
+    if line_starts(bytes, "diff --git ").len() != 1 { return "This change cannot be reverted hunk by hunk." }
     let hunks = line_starts(bytes, "@@ ")
-    if hunks.len() == 0 { return "Ce changement ne peut pas être annulé bloc par bloc." }
-    if hunk >= hunks.len() { return "Ce bloc n'existe plus." }
+    if hunks.len() == 0 { return "This change cannot be reverted hunk by hunk." }
+    if hunk >= hunks.len() { return "This hunk no longer exists." }
     let patch: Vec<u8> = []
     for i in 0..hunks[0] { patch.push(bytes[i]) }
     let end = if hunk + 1 < hunks.len() { hunks[hunk + 1] } else { bytes.len() }
     for i in hunks[hunk]..end { patch.push(bytes[i]) }
     if line_starts(bytes[0..hunks[0]], "new file mode ").len() > 0 && !keep_copy(t.path) {
-        return "Impossible de sauvegarder le fichier avant de le supprimer."
+        return "Cannot back up the file before deleting it."
     }
-    let dir = store_dir() ?? return "Dossier de données introuvable."
+    let dir = store_dir() ?? return "Data folder not found."
     let patch_file = "$dir\\tmp\\revert.patch"
     try {
         std.sys.Fs.make_dir_all("$dir\\tmp")?
         std.sys.Fs.write(patch_file, patch)?
     } catch {
-        _ => return "Impossible d'écrire le correctif temporaire."
+        _ => return "Cannot write the temporary patch."
     }
     let args: Vec<str> = ["apply", "--reverse", "--whitespace=nowarn"]
     let prefix = below(repo.cwd, repo.root) ?? ""
@@ -379,8 +379,8 @@ pub fn revert_hunk(cwd: str, file: str, hunk: u64) -> str needs { std.sys.Fs, st
     // `git apply` is all or nothing: a hunk that no longer matches changes no file.
     let applied = git(repo, repo.root, args.view_of())
     try { std.sys.Fs.remove(patch_file)? } catch { _ => {} }
-    let result = applied ?? return "git n'a pas pu être lancé."
-    if exit_code(result) != 0 { return "Ce bloc ne s'applique plus au fichier : rien n'a été modifié." }
-    if only_lf && present(t.path) && !keep_lf(t.path) { return "Bloc annulé, mais les fins de ligne du fichier ont changé." }
+    let result = applied ?? return "git could not be started."
+    if exit_code(result) != 0 { return "This hunk no longer applies to the file: nothing was changed." }
+    if only_lf && present(t.path) && !keep_lf(t.path) { return "Hunk reverted, but the file's line endings changed." }
     ""
 }

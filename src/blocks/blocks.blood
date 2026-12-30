@@ -61,7 +61,7 @@ pub fn message_rev(c: blocks.Ctx, id: str, m: contract.Message) -> u64 {
     open_rev(c, id, h)
 }
 
-/// The text parts of a message, as written: what "Copier" gives.
+/// The text parts of a message, as written: what "Copy" gives.
 pub fn message_text(m: contract.Message) -> str {
     let text = ""
     for part in m.parts {
@@ -76,7 +76,7 @@ pub fn message_text(m: contract.Message) -> str {
 priv fn copy_row(mut v: ui.View<blocks.Msg>, p: blocks.Pal, justify: ui.Justify, move text: str) {
     if text.is_empty() { return }
     v.row("copy", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify }) { mut v =>
-        button(mut v, "c", "Copier", p, .Ghost, blocks.Msg.Copy(text))
+        button(mut v, "c", "Copy", p, .Ghost, blocks.Msg.Copy(text))
     }
 }
 

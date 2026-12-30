@@ -8,9 +8,12 @@ Package {
     }
     deps: [
         Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "net", source: .Path { path: "../net" }, allow_ffi: true }
         Dep { name: "llm", source: .Path { path: "../llm" }, allow_ffi: true }
         Dep { name: "claude", source: .Path { path: "../claude" }, allow_ffi: true }
         Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
+        Dep { name: "skills", source: .Path { path: "../skills" } }
+        Dep { name: "servers", source: .Path { path: "../servers" }, allow_ffi: true }
         Dep { name: "blocks", source: .Path { path: "../blocks" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

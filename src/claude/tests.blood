@@ -61,6 +61,7 @@ fn shown(e: contract.Event) -> str {
         .Usage { input, output, cost_usd } => "usage:$input:$output:${(cost_usd * 10.0 + 0.5).to_u64()}"
         .ModeChanged(mode) => "mode:${match mode { .Manual => "manual", .AcceptEdits => "edits", .Plan => "plan" }}"
         .SignedOut(_) => "signedout"
+        .Server { name, .. } => "server:$name"
         .TurnEnd { error } => "turn:$error"
     }
 }
@@ -105,7 +106,7 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "hello")
     let log = until(events, "turn:")
-    ok = ok && has(log, "session:11111111-2222-3333-4444-555555555555\ntext:Bon\ntext:jour é\nthink:hmm\ntext: !\nusage:15:7:5\nturn:\n")
+    ok = ok && has(log, "session:11111111-2222-3333-4444-555555555555\ntext:Hel\ntext:lo é\nthink:hmm\ntext: !\nusage:15:7:5\nturn:\n")
 
     // Same process: the cost is this turn's share.
     turn(cmds, "args")
@@ -115,25 +116,25 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "tool")
     log = until(events, "ask:")
-    ok = ok && has(log, "start:t1:Edit:{\"file_path\":\"a.txt\",\"old_string\":\"un\",\"new_string\":\"deux\"}\nask:p1:t1:Edit:écriture:{\"file_path\"")
+    ok = ok && has(log, "start:t1:Edit:{\"file_path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}\nask:p1:t1:Edit:writing:{\"file_path\"")
     // The diff is the change against the file on disk, with its real line numbers.
-    ok = ok && has(log, "|false|") && has(log, "\\projet é\\a.txt|") && has(log, "@@ -1,5 +1,5 @@\n zéro\n-un\n+deux\n l0\n")
+    ok = ok && has(log, "|false|") && has(log, "\\project é\\a.txt|") && has(log, "@@ -1,5 +1,5 @@\n zero\n-one\n+two\n l0\n")
     let _ = cmds.send(.Answer { request: "p1", allow: true, always: true })
     log = until(events, "turn:")
     // "Always" is this very file, not the suggested switch to acceptEdits.
-    ok = ok && has(log, "\"rules\":[{\"toolName\":\"Edit\",\"ruleContent\":\"//") && has(log, "/projet é/a.txt\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
+    ok = ok && has(log, "\"rules\":[{\"toolName\":\"Edit\",\"ruleContent\":\"//") && has(log, "/project é/a.txt\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
     ok = ok && !log.contains("setMode") && !log.contains("mode:")
-    ok = ok && has(log, "end:t1:true:fait:--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-un\n+deux\n")
+    ok = ok && has(log, "end:t1:true:done:--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n")
 
     turn(cmds, "tool")
     log = until(events, "ask:")
     let _ = cmds.send(.Answer { request: "p1", allow: false, always: true })
     log = until(events, "turn:")
-    ok = ok && has(log, "\"behavior\":\"deny\",\"message\":") && has(log, "end:t1:false:refusé:\n") && !log.contains("updatedPermissions")
+    ok = ok && has(log, "\"behavior\":\"deny\",\"message\":") && has(log, "end:t1:false:refused:\n") && !log.contains("updatedPermissions")
 
     turn(cmds, "patch")
     log = until(events, "turn:")
-    ok = ok && has(log, "end:t2:true:écrit:--- a/a.txt\n+++ b/a.txt\n@@ -3,1 +3,1 @@\n-w\n+x\n")
+    ok = ok && has(log, "end:t2:true:written:--- a/a.txt\n+++ b/a.txt\n@@ -3,1 +3,1 @@\n-w\n+x\n")
 
     turn(cmds, "cancel")
     log = until(events, "turn:")
@@ -141,7 +142,7 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     // An answer to a request no longer pending sends nothing to the CLI.
     let _ = cmds.send(.Answer { request: "p2", allow: true, always: true })
-    turn(cmds, "rien")
+    turn(cmds, "nothing")
     log = until(events, "turn:")
     ok = ok && !log.contains("behavior")
 
@@ -158,19 +159,19 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
     turn(cmds, "touch")
     log = until(events, "ask:p6")
     let _ = cmds.send(.Answer { request: "p6", allow: true, always: true })
-    ok = ok && has(asked(log, "q1"), "|false|") && has(asked(log, "q1"), "\\projet é\\a.txt|")
+    ok = ok && has(asked(log, "q1"), "|false|") && has(asked(log, "q1"), "\\project é\\a.txt|")
     // Through a link that leaves the project.
-    ok = ok && has(asked(log, "q2"), "|true|") && has(asked(log, "q2"), "\\maison\\secret.txt|")
+    ok = ok && has(asked(log, "q2"), "|true|") && has(asked(log, "q2"), "\\home\\secret.txt|")
     ok = ok && has(asked(log, "q3"), "|true|") && has(asked(log, "q3"), "\\.env|") && has(asked(log, "q3"), "+A=1")
     ok = ok && has(asked(log, "q4"), "|true|") && has(asked(log, "q5"), "|true||")
     let multi = asked(log, "q6")
-    ok = ok && has(multi, "|false|") && has(multi, "-un\n+UN\n") && has(multi, "-fin\n+FIN\n") && !multi.contains("l20")
+    ok = ok && has(multi, "|false|") && has(multi, "-one\n+ONE\n") && has(multi, "-end\n+END\n") && !multi.contains("l20")
     ok = ok && asked(log, "q7").split("\n-x\n+z\n").len() == 3 && !asked(log, "q8").contains("@@")
     let secret = asked(log, "q9")
     ok = ok && has(secret, "|true|") && has(secret, ".credentials.json|\n") && !log.contains("SECRET")
     ok = ok && has(asked(log, "q10"), "|true||") && has(asked(log, "q11"), "|false|")
-    ok = ok && has(asked(log, "q12"), "new file") && has(asked(log, "q12"), "+neuf")
-    ok = ok && has(asked(log, "p6"), "p6:t-p6:Read:une deux:")
+    ok = ok && has(asked(log, "q12"), "new file") && has(asked(log, "q12"), "+new")
+    ok = ok && has(asked(log, "p6"), "p6:t-p6:Read:one two:")
     log = until(events, "turn:")
     // Outside the project: asked every time, nothing is remembered.
     ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("updatedPermissions")
@@ -210,7 +211,7 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "split")
     log = until(events, "turn:")
-    ok = ok && has(log, "text:coupé\n")
+    ok = ok && has(log, "text:split\n")
 
     turn(cmds, "huge")
     log = until(events, "turn:")
@@ -218,10 +219,10 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "noisy")
     log = until(events, "turn:")
-    ok = ok && has(log, "text:calme\n")
+    ok = ok && has(log, "text:calm\n")
 
     turn(cmds, "wait")
-    log = until(events, "text:attends")
+    log = until(events, "text:waiting")
     let _ = cmds.send(.Interrupt)
     log = until(events, "turn:")
     ok = ok && has(log, "turn:\n")
@@ -235,7 +236,7 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "crash")
     log = until(events, "turn:")
-    ok = ok && has(log, "text:avant\nturn:Claude Code s'est arrêté de façon inattendue (boom)\n")
+    ok = ok && has(log, "text:before\nturn:Claude Code stopped unexpectedly (boom)\n")
 
     // The next message starts it again and resumes, with the current settings.
     turn(cmds, "args")
@@ -262,14 +263,14 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "lost")
     log = until(events, "turn:")
-    ok = ok && has(log, "turn:la session précédente est introuvable")
+    ok = ok && has(log, "turn:The previous session could not be found")
     turn(cmds, "args")
     log = until(events, "turn:")
     ok = ok && !log.contains("--resume")
 
     turn(cmds, "signedout")
     log = until(events, "turn:")
-    ok = ok && has(log, "signedout\nturn:Claude Code n'est pas connecté\n") && !log.contains("text:")
+    ok = ok && has(log, "signedout\nturn:Claude Code is not signed in\n") && !log.contains("text:")
 
     let _ = cmds.send(.Shutdown)
     ok
@@ -290,18 +291,18 @@ fn flood_test(exe: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys
     assert sent is .Ok(_) && most > 0 && most <= 16
 }
 
-/// Files the permission requests are about. `lien` is a junction that leaves the project.
+/// Files the permission requests are about. `link` is a junction that leaves the project.
 fn files(project: str, home: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
-    let text = "zéro\r\nun\r\n"
+    let text = "zero\r\none\r\n"
     for i in 0..40 { text.push("l$i\r\n") }
-    text.push("fin\r\n")
+    text.push("end\r\n")
     std.sys.write_text("$project\\a.txt", text)?
     std.sys.write_text("$project\\rep.txt", "x\nb\nc\nd\ne\nf\ng\nh\ni\nj\nx\n")?
     std.sys.write_text("$home\\secret.txt", "s")?
     std.sys.Fs.make_dir_all("$home\\.claude")?
     std.sys.write_text("$home\\.claude\\.credentials.json", "SECRET")?
     let link = std.sys.command("cmd.exe")
-    for a in ["/d", "/c", "mklink", "/J", "$project\\lien", home.clone()] { std.sys.arg(mut link, a) }
+    for a in ["/d", "/c", "mklink", "/J", "$project\\link", home.clone()] { std.sys.arg(mut link, a) }
     let _ = std.sys.Process.run(link)?
 }
 
@@ -313,8 +314,8 @@ fn fake_env(bin: str, home: str) -> Vec<str> needs { std.sys.Env } {
 
 fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero } {
     let bin = "$dir\\zone\\bin"
-    let project = "$dir\\projet é"
-    let home = "$dir\\maison"
+    let project = "$dir\\project é"
+    let home = "$dir\\home"
     std.sys.Fs.make_dir_all(home)?
     std.sys.Fs.make_dir_all(bin)?
     std.sys.Fs.make_dir_all(project)?

@@ -100,7 +100,7 @@ pub fn preview(name: str, input: str, cwd: str) -> str needs { std.sys.Fs } {
     let kept = cut(diff, MAX_PREVIEW)
     let end = try { std.text.rfind(kept, "\n")? } catch { _ => kept.len() }
     // A line starting with `\` is a note, not a change.
-    "${kept[0..end]}\n\\ Aperçu coupé : la suite des changements n'est pas montrée.\n"
+    "${kept[0..end]}\n\\ Preview cut off: the remaining changes are not shown.\n"
 }
 
 /// `stopped` is polled while a long tool runs: once true, the tool ends and says so.

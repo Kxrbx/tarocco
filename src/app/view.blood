@@ -138,6 +138,8 @@ struct Layout {
     stops: Vec<Vec<Stop>>
     first: u64
     caret: u64
+    /// The `/` menu is open: it takes Up, Down and Tab.
+    menu: bool
 }
 
 fn input_reply(ev: ui.InputEvent, field: app.Field, l: Layout) -> ui.Reply<app.Msg> {
@@ -156,6 +158,7 @@ fn input_reply(ev: ui.InputEvent, field: app.Field, l: Layout) -> ui.Reply<app.M
         .Focus => .Focus(true)
         .Blur => .Focus(false)
         .Key { key, .. } => match key {
+            .Tab => if l.menu && !shift { return .Send(.Complete) } else { return .Pass }
             .Enter => if shift { .Insert("\n") } else if cmd { return .Pass } else { .Submit }
             .Space => if cmd { return .Pass } else { .Insert(" ") }
             .Backspace => .Delete { forward: false, word: cmd }
@@ -165,6 +168,7 @@ fn input_reply(ev: ui.InputEvent, field: app.Field, l: Layout) -> ui.Reply<app.M
             .Home => .Place { at: l.lines[row].start, extend: shift }
             .End => .Place { at: l.lines[row].end, extend: shift }
             .Up | .Down => {
+                if l.menu { return .Send(.Arrow(key is .Down)) }
                 // Only the drawn lines have measured stops; elsewhere go to the line's start.
                 let to = if key is .Up { if row == 0 { 0 } else { row - 1 } } else { std.num.min<u64>(row + 1, l.lines.len() - 1) }
                 let x = if row >= l.first && row - l.first < l.stops.len() { x_of(l.stops[row - l.first], l.caret) } else { 0.0 }
@@ -201,10 +205,10 @@ fn run(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, selected: bo
 }
 
 /// An editable text area of up to `rows` lines, `width` wide.
-fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, focused: bool, hint: str, width: f32, rows: u64, size: f32) {
+fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, focused: bool, hint: str, width: f32, rows: u64, size: f32, menu: bool) {
     let f = font(size, ui.FACE_REGULAR)
     // A key is drawn as dots, its caret always at the end.
-    let secret = field != .Composer
+    let secret = field == .GoKey || field == .GatewayKey
     let shown = if secret { std.text.repeat("•", std.num.min<u64>(std.text.char_count(e.text), 40)) } else { e.text.clone() }
     let caret = if secret { shown.len } else { e.caret }
     let lines = app.wrap(shown, width - 24.0, { piece => v.measure_text(piece, f) })
@@ -249,7 +253,7 @@ fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, fi
             }
         }
     }
-    let layout = Layout { lines: move lines, stops: move drawn, first, caret }
+    let layout = Layout { lines: move lines, stops: move drawn, first, caret, menu }
     v.on_input { move ev => input_reply(ev, field, layout) }
 }
 
@@ -268,9 +272,9 @@ fn thread_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64) {
         v.row("edit-$id", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
             let st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg), border: .Some(t.ring), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, ui.FACE_REGULAR) })
             let owner = id.clone()
-            v.field("name", "Nouveau titre", s.threads[i].title, ui.FieldSpec { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 28.0 }, style: st }, { move title => .B(.RenameThread { id: owner.clone(), title }) })
+            v.field("name", "New title", s.threads[i].title, ui.FieldSpec { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 28.0 }, style: st }, { move title => .B(.RenameThread { id: owner.clone(), title }) })
             v.on_key(.Enter, ui.Mods {}, .B(.ToggleFold(rename.clone())))
-            icon_button(t, mut v, "ok", "checkmark", "Terminer", 28.0, .B(.ToggleFold(rename.clone())))
+            icon_button(t, mut v, "ok", "checkmark", "Done", 28.0, .B(.ToggleFold(rename.clone())))
         }
         return
     }
@@ -287,13 +291,13 @@ fn thread_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64) {
         say(mut v, "title", title, t.fg, 13.5, ui.FACE_REGULAR)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if more {
-            icon_button(t, mut v, "more", "ellipsis", "Actions du fil", 24.0, .B(.ToggleFold(menu.clone())))
+            icon_button(t, mut v, "more", "ellipsis", "Thread actions", 24.0, .B(.ToggleFold(menu.clone())))
         }
     }
     if s.open(menu) {
         v.col("menu-$id", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-            item(t, mut v, "rename", "pencil", "Renommer", false, .B(.ToggleFold(rename.clone())))
-            item(t, mut v, "archive", "tray", if s.threads[i].archived { "Désarchiver" } else { "Archiver" }, false, .B(.ArchiveThread(id.clone())))
+            item(t, mut v, "rename", "pencil", "Rename", false, .B(.ToggleFold(rename.clone())))
+            item(t, mut v, "archive", "tray", if s.threads[i].archived { "Unarchive" } else { "Archive" }, false, .B(.ArchiveThread(id.clone())))
         }
     }
 }
@@ -308,17 +312,17 @@ fn sidebar(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     let st = filled(mut v, t.sidebar, 0.0)
     v.col("side", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, style: st }) { mut v =>
         v.col("top", ui.Box { pad: ui.Insets.all(8.0), gap: 4.0 }) { mut v =>
-            item(t, mut v, "new", "square.and.pencil", "Nouveau fil", s.open("app:new"), .B(.ToggleFold("app:new")))
+            item(t, mut v, "new", "square.and.pencil", "New thread", s.open("app:new"), .B(.ToggleFold("app:new")))
             if s.open("app:new") {
                 v.col("projects", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
                     for i in 0..s.settings.projects.len() {
                         let cwd = s.settings.projects[i].clone()
                         item(t, mut v, "p$i", "folder", app.project_name(cwd), false, .B(.NewThread(cwd.clone())))
                     }
-                    item(t, mut v, "add", "plus", "Ajouter un projet…", false, .B(.AddProject))
+                    item(t, mut v, "add", "plus", "Add project…", false, .B(.AddProject))
                 }
             }
-            search_box(t, mut v, "search", "Rechercher un fil", s.search, { move q => .B(.SearchThreads(q)) })
+            search_box(t, mut v, "search", "Search threads", s.search, { move q => .B(.SearchThreads(q)) })
         }
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
             v.col("groups", ui.Box { pad: ui.Insets.xy(8.0, 0.0), gap: 2.0 }) { mut v =>
@@ -331,19 +335,19 @@ fn sidebar(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
                         shown += 1
                     }
                 }
-                if !s.search.is_empty() && shown == 0 { section(t, mut v, "none", "Aucun fil trouvé") }
-                if s.settings.projects.is_empty() && s.threads.is_empty() { section(t, mut v, "empty", "Aucun projet pour l'instant") }
+                if !s.search.is_empty() && shown == 0 { section(t, mut v, "none", "No threads found") }
+                if s.settings.projects.is_empty() && s.threads.is_empty() { section(t, mut v, "empty", "No projects yet") }
                 let old = app.archived(s)
                 if !old.is_empty() {
                     let open = s.open("app:archived")
-                    item(t, mut v, "archived", if open { "chevron.down" } else { "chevron.right" }, "Archivés (${old.len()})", false, .B(.ToggleFold("app:archived")))
+                    item(t, mut v, "archived", if open { "chevron.down" } else { "chevron.right" }, "Archived (${old.len()})", false, .B(.ToggleFold("app:archived")))
                     if open { for i in old { thread_row(s, t, mut v, i) } }
                 }
             }
         }
         v.col("foot", ui.Box { pad: ui.Insets.all(8.0), gap: 2.0 }) { mut v =>
-            item(t, mut v, "addproj", "folder", "Ajouter un projet", false, .B(.AddProject))
-            item(t, mut v, "settings", "gearshape", "Réglages", false, .B(.OpenPopup(.Settings)))
+            item(t, mut v, "addproj", "folder", "Add project", false, .B(.AddProject))
+            item(t, mut v, "settings", "gearshape", "Settings", false, .B(.OpenPopup(.Settings)))
         }
     }
     let line = filled(mut v, t.border, 0.0)
@@ -366,7 +370,7 @@ fn tab(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, on: bool, m
 
 fn header(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
     v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        icon_button(t, mut v, "side", "line.3.horizontal", "Barre latérale (Ctrl+B)", 28.0, .B(.ToggleSidebar))
+        icon_button(t, mut v, "side", "line.3.horizontal", "Sidebar (Ctrl+B)", 28.0, .B(.ToggleSidebar))
         if s.thread(s.current) is .Some(i) {
             let title = fit(mut v, s.threads[i].title, std.num.max<f32>(80.0, width - 320.0), font(14.0, ui.FACE_MEDIUM))
             say(mut v, "title", title, t.fg, 14.0, ui.FACE_MEDIUM)
@@ -383,12 +387,12 @@ fn header(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
 fn welcome(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
         app.mark(mut v, 48.0)
-        say(mut v, "h", "Que voulez-vous faire ?", t.fg, 24.0, ui.FACE_MEDIUM)
+        say(mut v, "h", "What would you like to do?", t.fg, 24.0, ui.FACE_MEDIUM)
         if s.settings.projects.is_empty() && s.thread(s.current) is .None {
-            say(mut v, "p", "Ajoutez le dossier d'un projet pour commencer.", t.muted_fg, 14.0, ui.FACE_REGULAR)
-            button(t, mut v, "add", "Ajouter un projet", true, .B(.AddProject))
+            say(mut v, "p", "Add a project folder to get started.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+            button(t, mut v, "add", "Add project", true, .B(.AddProject))
         } else {
-            say(mut v, "p", "Écrivez votre demande ci-dessous. Ctrl+K ouvre les commandes.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+            say(mut v, "p", "Type your request below. Ctrl+K opens commands.", t.muted_fg, 14.0, ui.FACE_REGULAR)
         }
     }
 }
@@ -399,10 +403,10 @@ fn banner(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f3
         icon(mut v, "i", "exclamationmark.triangle", t.warn_fg, 16.0)
         let body = ink(mut v, t.warn_fg, 14.0, ui.FACE_REGULAR)
         let f = font(12.0, ui.FACE_MEDIUM)
-        let copy = v.measure_text("Copier", f) + 16.0
+        let copy = v.measure_text("Copy", f) + 16.0
         v.text_box("t", text, .Fixed { pt: width - 62.0 - copy }, .Hug, body)
         let quiet = v.style(ui.Style { color: .Some(t.warn_fg), hover_bg: .Some(t.warn_border), radius: 6.0, font: f, pad: ui.Insets.xy(8.0, 3.0) })
-        v.button_box("copy", "Copier", .Fixed { pt: copy }, .Fixed { pt: 22.0 }, quiet, .B(.Copy(text.clone())))
+        v.button_box("copy", "Copy", .Fixed { pt: copy }, .Fixed { pt: 22.0 }, quiet, .B(.Copy(text.clone())))
     }
 }
 
@@ -432,6 +436,8 @@ fn thread_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64, wid
                         }
                     }
                 }
+                let asked = app.unanswered(s)
+                if !asked.is_empty() { server_card(s, t, mut v, "declared", asked[0], column) }
                 if s.errors.lookup(s.current) is .Some(error) { banner(t, mut v, "error", error, column) }
                 // Until the reply starts; from then on `blocks` draws its own indicator.
                 if running && count > 0 && s.threads[i].messages[count - 1].role == .User { say(mut v, "working", "●", t.blue, 14.0, ui.FACE_REGULAR) }
@@ -449,14 +455,14 @@ fn diff_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
                 if !s.diff_error.is_empty() { banner(t, mut v, "refused", s.diff_error, std.num.min<f32>(blocks.diff_width(vw), width - 32.0)) }
                 if s.untrusted {
                     let wide = std.num.min<f32>(blocks.diff_width(vw), width - 32.0)
-                    banner(t, mut v, "untrusted", "Ce projet n'est pas encore approuvé. Son diff reste masqué tant que vous ne lui faites pas confiance.", wide)
+                    banner(t, mut v, "untrusted", "This project is not trusted yet. Its diff stays hidden until you trust it.", wide)
                     let ink_button = v.style(ui.Style { bg: .Some(t.primary), color: .Some(t.primary_fg), radius: 8.0, font: font(13.0, ui.FACE_MEDIUM) })
-                    let button_w = v.measure_text("Approuver le projet…", font(13.0, ui.FACE_MEDIUM)) + 28.0
-                    v.button_box("trust", "Approuver le projet…", .Fixed { pt: button_w }, .Fixed { pt: 32.0 }, ink_button, .B(.OpenPopup(.Trust)))
+                    let button_w = v.measure_text("Trust project…", font(13.0, ui.FACE_MEDIUM)) + 28.0
+                    v.button_box("trust", "Trust project…", .Fixed { pt: button_w }, .Fixed { pt: 32.0 }, ink_button, .B(.OpenPopup(.Trust)))
                 } else if s.diff.is_empty() && !s.diff_problem.is_empty() {
                     banner(t, mut v, "problem", s.diff_problem, std.num.min<f32>(blocks.diff_width(vw), width - 32.0))
                 } else if s.diff.is_empty() {
-                    say(mut v, "none", "Aucune modification dans ce projet.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+                    say(mut v, "none", "No changes in this project.", t.muted_fg, 14.0, ui.FACE_REGULAR)
                 } else {
                     let ctx = blocks.Ctx { dark: t.dark, open: s.folds.clone(), streaming: false }
                     v.scope("review", app.from_block) { mut c => blocks.diff_review(ctx, mut c, "diff", s.diff) }
@@ -493,7 +499,7 @@ fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
             let stat = app.diff_stat(s.diff)
             if stat.files > 0 && s.tab == .Chat {
                 let st = v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.hover), radius: 8.0 })
-                let label = if stat.files == 1 { "1 fichier modifié" } else { "${stat.files} fichiers modifiés" }
+                let label = if stat.files == 1 { "1 file changed" } else { "${stat.files} files changed" }
                 let added = "+${stat.added}"
                 let removed = "−${stat.removed}"
                 let mono = font(11.0, ui.FACE_MONO)
@@ -505,10 +511,11 @@ fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
                     say(mut v, "del", removed, t.del, 11.0, ui.FACE_MONO)
                 }
             }
+            slash_menu(s, t, mut v, column)
             let focused = s.focus == .Some(.Composer)
             let card = v.style(ui.Style { bg: .Some(t.composer), border: .Some(if focused { t.focus } else { t.border }), border_w: 1.0, radius: 16.0 })
             v.col("card", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0), style: card }) { mut v =>
-                text_area(t, mut v, "input", s.composer, .Composer, focused, "Envoyez un message…", column - 16.0, 8, 15.0)
+                text_area(t, mut v, "input", s.composer, .Composer, focused, "Send a message…", column - 16.0, 8, 15.0, !app.slash(s).is_empty())
                 v.row("actions", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
                     let (provider, model) = app.current_model(s)
                     picker(t, mut v, "model", app.model_name(s, provider, model), .B(.OpenPopup(.Models)))
@@ -523,7 +530,7 @@ fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
                     })
                     v.row("send", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
                         v.on_click(.B(if running { .Stop } else { .Send }))
-                        v.describe_label(if running { "Arrêter la réponse" } else { "Envoyer" })
+                        v.describe_label(if running { "Stop response" } else { "Send" })
                         icon(mut v, "i", if running { "stop.fill" } else { "arrow.up" }, t.primary_fg, 14.0)
                     }
                 }
@@ -559,9 +566,9 @@ fn models_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
 fn modes_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     let i: u64 = 0
     for p in [
-        (contract.Mode.Manual, "Manuel", "Demande avant chaque écriture et commande"),
-        (contract.Mode.AcceptEdits, "Accepter les modifications", "Écrit dans le projet sans demander"),
-        (contract.Mode.Plan, "Plan", "Lit et propose, sans rien modifier"),
+        (contract.Mode.Manual, "Manual", "Asks before every write and command"),
+        (contract.Mode.AcceptEdits, "Accept edits", "Writes to the project without asking"),
+        (contract.Mode.Plan, "Plan", "Reads and proposes, without changing anything"),
     ] {
         let on = s.mode(s.current) == p.0
         let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None } })
@@ -576,7 +583,7 @@ fn modes_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
 
 fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
     v.col("head", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
-        search_box(t, mut v, "q", "Tapez une commande", s.palette, { move q => .B(.PaletteQuery(q)) })
+        search_box(t, mut v, "q", "Type a command", s.palette, { move q => .B(.PaletteQuery(q)) })
         v.on_key(.Up, ui.Mods {}, .Arrow(false))
         v.on_key(.Down, ui.Mods {}, .Arrow(true))
         v.on_key(.Enter, ui.Mods {}, .B(.PaletteRun(s.palette_ix)))
@@ -595,7 +602,7 @@ fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
                 say(mut v, "k", list[i].keys, t.muted_fg, 11.0, ui.FACE_MONO)
             }
         }
-        if list.is_empty() { section(t, mut v, "none", "Aucune commande ne correspond") }
+        if list.is_empty() { section(t, mut v, "none", "No matching commands") }
     }
 }
 
@@ -604,16 +611,16 @@ fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, fie
     let provider: contract.Provider = if field == .GoKey { .OpenCodeGo } else { .OpenGateway }
     let focused = s.focus == .Some(field)
     let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
-    let hint = if saved { "Clé enregistrée, collez-en une autre pour la remplacer" } else { "Collez votre clé API" }
+    let hint = if saved { "Key saved, paste another to replace it" } else { "Paste your API key" }
     v.col("$key-box", ui.Box { style: box }) { mut v =>
-        text_area(t, mut v, key, e, field, focused, hint, width, 1, 14.0)
+        text_area(t, mut v, key, e, field, focused, hint, width, 1, 14.0, false)
     }
     v.row("$key-save", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        button(t, mut v, "save", "Enregistrer la clé", false, .B(.SaveKey(provider)))
-        if saved { button(t, mut v, "remove", "Supprimer la clé", false, .B(.RemoveKey(provider))) }
-        if s.saved == key { say(mut v, "ok", "Clé enregistrée", t.add, 12.0, ui.FACE_REGULAR) }
-        if s.saved == "-$key" { say(mut v, "gone", "Clé supprimée", t.muted_fg, 12.0, ui.FACE_REGULAR) }
-        if s.saved == "!$key" { say(mut v, "ko", "La clé n'a pas pu être enregistrée.", t.destructive, 12.0, ui.FACE_REGULAR) }
+        button(t, mut v, "save", "Save key", false, .B(.SaveKey(provider)))
+        if saved { button(t, mut v, "remove", "Remove key", false, .B(.RemoveKey(provider))) }
+        if s.saved == key { say(mut v, "ok", "Key saved", t.add, 12.0, ui.FACE_REGULAR) }
+        if s.saved == "-$key" { say(mut v, "gone", "Key removed", t.muted_fg, 12.0, ui.FACE_REGULAR) }
+        if s.saved == "!$key" { say(mut v, "ko", "The key could not be saved.", t.destructive, 12.0, ui.FACE_REGULAR) }
     }
 }
 
@@ -628,35 +635,52 @@ fn status(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str, state: st
 
 fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, height: f32) {
     v.row("title", ui.Box { align: .Center, pad: ui.Insets { left: 20.0, top: 12.0, right: 12.0, bottom: 4.0 } }) { mut v =>
-        say(mut v, "t", "Réglages", t.fg, 16.0, ui.FACE_MEDIUM)
+        say(mut v, "t", "Settings", t.fg, 16.0, ui.FACE_MEDIUM)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        icon_button(t, mut v, "close", "xmark", "Fermer", 28.0, .B(.ClosePopup))
+        icon_button(t, mut v, "close", "xmark", "Close", 28.0, .B(.ClosePopup))
+    }
+    v.row("pages", ui.Box { gap: 6.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+        chip(t, mut v, "general", "General", s.page == .General, .B(.OpenSettings(.General)))
+        chip(t, mut v, "servers", "MCP servers", s.page == .Servers, .B(.OpenSettings(.Servers)))
+        chip(t, mut v, "skills", "Skills", s.page == .Skills, .B(.OpenSettings(.Skills)))
     }
     let inner = width - 40.0
-    v.scroll("body", ui.Box { h: .Fixed { pt: std.num.min<f32>(500.0, height - 140.0) } }) { mut v =>
+    // One scroll per page: each keeps its own position.
+    let body = match s.page {
+        .General => "body"
+        .Servers => "servers"
+        .Skills => "skills"
+    }
+    v.scroll(body, ui.Box { h: .Fixed { pt: std.num.min<f32>(500.0, height - 180.0) } }) { mut v =>
         v.col("sections", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 8.0, right: 20.0, bottom: 20.0 } }) { mut v =>
-            let claude = if s.claude == 1 { "Connecté" } else if s.claude == 2 { "Non connecté" } else { "Vérification…" }
-            status(t, mut v, "claude", "Claude", claude, s.claude == 1)
-            button(t, mut v, "signin", "Se connecter", s.claude != 1, .B(.SignInClaude))
-            hline(mut v, "l1", t.hairline)
-            status(t, mut v, "go", "OpenCode Go", if s.has_go { "Clé enregistrée" } else { "Aucune clé" }, s.has_go)
-            key_field(s, t, mut v, "gokey", .GoKey, s.has_go, inner)
-            hline(mut v, "l2", t.hairline)
-            status(t, mut v, "gw", "Open Gateway", if s.has_gateway { "Clé enregistrée" } else { "Aucune clé" }, s.has_gateway)
-            say(mut v, "urll", "Adresse", t.muted_fg, 12.0, ui.FACE_REGULAR)
-            search_box(t, mut v, "url", "Adresse d'Open Gateway", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
-            if !app.valid_base_url(s.settings.gateway_url) {
-                say(mut v, "bad", "Adresse refusée : il faut https:// (http seulement pour localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
-            }
-            key_field(s, t, mut v, "gwkey", .GatewayKey, s.has_gateway, inner)
-            hline(mut v, "l3", t.hairline)
-            say(mut v, "themel", "Thème", t.fg, 14.0, ui.FACE_SEMIBOLD)
-            v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
-                button(t, mut v, "system", "Système", s.settings.theme == "system", .B(.SetTheme(.System)))
-                button(t, mut v, "light", "Clair", s.settings.theme == "light", .B(.SetTheme(.Light)))
-                button(t, mut v, "dark", "Sombre", s.settings.theme == "dark", .B(.SetTheme(.Dark)))
-            }
+            if s.page == .Servers { servers_page(s, t, mut v, inner) }
+            else if s.page == .Skills { skills_page(s, t, mut v, inner) }
+            else { general_page(s, t, mut v, inner) }
         }
+    }
+}
+
+fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32) {
+    let claude = if s.claude == 1 { "Connected" } else if s.claude == 2 { "Not connected" } else { "Checking…" }
+    status(t, mut v, "claude", "Claude", claude, s.claude == 1)
+    button(t, mut v, "signin", "Connect", s.claude != 1, .B(.SignInClaude))
+    hline(mut v, "l1", t.hairline)
+    status(t, mut v, "go", "OpenCode Go", if s.has_go { "Key saved" } else { "No key" }, s.has_go)
+    key_field(s, t, mut v, "gokey", .GoKey, s.has_go, inner)
+    hline(mut v, "l2", t.hairline)
+    status(t, mut v, "gw", "Open Gateway", if s.has_gateway { "Key saved" } else { "No key" }, s.has_gateway)
+    say(mut v, "urll", "Address", t.muted_fg, 12.0, ui.FACE_REGULAR)
+    search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
+    if !app.valid_base_url(s.settings.gateway_url) {
+        say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+    }
+    key_field(s, t, mut v, "gwkey", .GatewayKey, s.has_gateway, inner)
+    hline(mut v, "l3", t.hairline)
+    say(mut v, "themel", "Theme", t.fg, 14.0, ui.FACE_SEMIBOLD)
+    v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
+        button(t, mut v, "system", "System", s.settings.theme == "system", .B(.SetTheme(.System)))
+        button(t, mut v, "light", "Light", s.settings.theme == "light", .B(.SetTheme(.Light)))
+        button(t, mut v, "dark", "Dark", s.settings.theme == "dark", .B(.SetTheme(.Dark)))
     }
 }
 
@@ -679,7 +703,7 @@ fn dialog_button(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str,
     } }
 }
 
-/// Title, a path or file name in a code box, the explanation, then "Annuler" and the action.
+/// Title, a path or file name in a code box, the explanation, then "Cancel" and the action.
 fn confirm_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, title: str, path: str, why: str, action: str, move msg: app.Msg) {
     let inner = width - 40.0
     let mono = font(12.0, ui.FACE_MONO)
@@ -694,7 +718,7 @@ fn confirm_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
         v.text_box("why", why, .Fixed { pt: inner }, .Hug, body)
     }
     v.row("actions", ui.Box { justify: .End, gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
-        dialog_button(s, t, mut v, "cancel", "Annuler", false, .Cancel, .B(.ClosePopup))
+        dialog_button(s, t, mut v, "cancel", "Cancel", false, .Cancel, .B(.ClosePopup))
         dialog_button(s, t, mut v, "confirm", action, true, .Confirm, move msg)
     }
 }
@@ -708,7 +732,7 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
     let left = side + std.num.max<f32>(16.0, (content - COLUMN) / 2.0) + 8.0
     let lines = app.wrap(s.composer.text, std.num.min<f32>(COLUMN, content - 32.0) - 40.0, { piece => v.measure_text(piece, font(15.0, ui.FACE_REGULAR)) }).len()
     let above = 72.0 + std.num.max<f32>(40.0, std.num.min<u64>(lines, 8).to_f32() * LINE + 8.0)
-    let width: f32 = if menu { if p == .Models { 288.0 } else { 320.0 } } else if p == .Palette { 560.0 } else { 440.0 }
+    let width: f32 = if menu { if p == .Models { 288.0 } else { 320.0 } } else if p == .Palette || p == .Settings { 560.0 } else { 440.0 }
     let veil = v.style(ui.Style { overlay: true, bg: .Some(if menu { ui.Color.from_rgb(0x000000, 0.0) } else { ui.Color.from_rgb(0x000000, 0.35) }) })
     let pad = if menu { ui.Insets { left, top: 0.0, right: 0.0, bottom: above } }
         else if p == .Palette { ui.Insets { left: 0.0, top: vp.h * 0.18, right: 0.0, bottom: 0.0 } }
@@ -727,14 +751,17 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
                 .Palette => palette_panel(s, t, mut v, width)
                 .Settings => settings_panel(s, t, mut v, width, vp.h)
                 // Before the first engine starts in a folder: its own settings can run things on this PC.
-                .Trust => confirm_panel(s, t, mut v, width, "Faire confiance à ce projet ?", blocks.visible(s.trust),
-                    "Les réglages d'agent de ce projet, ses hooks et les commandes qu'il autorise peuvent s'exécuter sur ce PC. Ne continuez que si vous savez d'où vient ce dossier.",
-                    "Faire confiance", .B(.TrustProject(s.trust.clone())))
+                .Trust => confirm_panel(s, t, mut v, width, "Trust this project?", blocks.visible(s.trust),
+                    "This project's agent settings, hooks and allowed commands can run on this PC. Continue only if you know where this folder comes from.",
+                    "Trust this project", .B(.TrustProject(s.trust.clone())))
                 .ConfirmRevert => if s.revert is .Some(r) {
-                    confirm_panel(s, t, mut v, width, "Supprimer ce fichier ?", blocks.visible(r.file),
-                        "Git ne suit pas encore ce fichier : annuler ce changement le supprime. Une copie est gardée dans %APPDATA%\\BloodAgent\\trash.",
-                        "Supprimer le fichier", .B(.ConfirmRevert))
+                    confirm_panel(s, t, mut v, width, "Delete this file?", blocks.visible(r.file),
+                        "Git does not track this file yet: reverting this change deletes it. A copy is kept in %APPDATA%\\BloodAgent\\trash.",
+                        "Delete file", .B(.ConfirmRevert))
                 }
+                .ConfirmRemove => confirm_panel(s, t, mut v, width, "Remove this server?", blocks.visible(s.removing),
+                    "It will be removed from your settings, along with its saved variables.",
+                    "Remove", .Ext(.ConfirmRemove))
             }
         }
         // Clicks inside the panel stop here instead of closing it.
@@ -759,7 +786,14 @@ pub fn view(s: app.State, mut v: ui.View<app.Msg>) {
                 match s.tab {
                     .Chat => match s.thread(s.current) {
                         .Some(i) if !s.threads[i].messages.is_empty() => thread_view(s, t, mut v, i, width)
-                        _ => welcome(s, t, mut v)
+                        _ => if app.unanswered(s).is_empty() { welcome(s, t, mut v) } else {
+                            let column = std.num.min<f32>(COLUMN, width - 32.0)
+                            v.scroll("declared", ui.Box { h: .Fill }) { mut v =>
+                                v.col("wrap", ui.Box { align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+                                    server_card(s, t, mut v, "card", app.unanswered(s)[0], column)
+                                }
+                            }
+                        }
                     }
                     .Diff => diff_view(s, t, mut v, width)
                 }

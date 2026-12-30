@@ -8,10 +8,10 @@ fn thread(id: str, title: str, cwd: str, updated: i64) -> tools.Thread {
 fn fresh() -> app.State {
     let s = app.State.new(tools.Settings {
         provider: .Claude, model: "sonnet", mode: .Manual, theme: "light"
-        gateway_url: "https://apis.opengateway.ai/v1", projects: ["C:\\a\\un", "C:\\a\\deux"], trusted: ["C:\\a\\un", "C:\\a\\deux"]
+        gateway_url: "https://apis.opengateway.ai/v1", projects: ["C:\\a\\alpha", "C:\\a\\beta"], trusted: ["C:\\a\\alpha", "C:\\a\\beta"]
     })
-    s.threads.push(thread("x", "Été chargé", "C:\\a\\un", 1))
-    s.threads.push(thread("y", "Autre", "C:\\a\\deux", 2))
+    s.threads.push(thread("x", "Café", "C:\\a\\alpha", 1))
+    s.threads.push(thread("y", "Other", "C:\\a\\beta", 2))
     s.current = "x"
     // Trust is then a plain comparison of the invented paths.
     s.demo = true
@@ -25,11 +25,11 @@ fn send_text(mut s: app.State, text: str) -> Vec<app.Action> needs { std.sys.Fs 
 
 test "editor: insert, selection, word delete and undo" {
     let e = app.Editor {}
-    e.insert("bonjour le monde")
+    e.insert("hello brave world")
     e.delete(false, true)
-    assert e.text == "bonjour le "
+    assert e.text == "hello brave "
     e.revert()
-    assert e.text == "bonjour le monde"
+    assert e.text == "hello brave world"
     e.select_all()
     e.insert("é\r\nè")
     assert e.text == "é\nè"
@@ -56,7 +56,7 @@ test "wrap: breaks on spaces, keeps newlines, splits long words" {
 test "sending starts an engine once and keeps the history out of the new message" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let out = send_text(mut s, "salut")
+        let out = send_text(mut s, "hello")
         let starts: u64 = 0
         for a in out {
             if a is .Start { slot: _, job } {
@@ -68,19 +68,19 @@ test "sending starts an engine once and keeps the history out of the new message
         assert starts == 1
         assert s.running("x")
         assert s.composer.text == ""
-        assert s.threads[0].title == "salut"
+        assert s.threads[0].title == "hello"
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
-        for a in send_text(mut s, "encore") { assert !(a is .Start { .. }) }
+        for a in send_text(mut s, "again") { assert !(a is .Start { .. }) }
     }
 }
 
 test "events go to the thread of their slot, not the open one" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         s.current = "y"
-        let _ = app.apply_event(mut s, 0, .Text("Bon"))
-        let _ = app.apply_event(mut s, 0, .Text("jour"))
+        let _ = app.apply_event(mut s, 0, .Text("Hel"))
+        let _ = app.apply_event(mut s, 0, .Text("lo"))
         let _ = app.apply_event(mut s, 0, .Usage { input: 1200, output: 34, cost_usd: 0.0 })
         assert s.threads[1].messages.len() == 0
         assert s.threads[0].messages.len() == 2
@@ -93,11 +93,11 @@ test "events go to the thread of their slot, not the open one" {
 test "a permission request puts the thread on top and an answer clears it" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         let _ = app.apply_event(mut s, 0, .ToolStart(contract.ToolCall { id: "t", name: "bash", input: "{}", state: .Running, output: "", diff: "" }))
         let _ = app.apply_event(mut s, 0, .Ask { request: "r", tool_id: "t", tool: "bash", input: "{}", reason: "", target: "", outside: false, diff: "" })
         assert s.waiting("x")
-        assert app.groups(s)[0].name == "M'attendent"
+        assert app.groups(s)[0].name == "Waiting for you"
         let told = false
         for a in app.apply(mut s, .Answer { request: card_key(s.asks[0]), allow: true, always: false }) {
             if a is .Tell { slot: _, cmd: .Answer { request, .. } } { told = request == "r" }
@@ -110,17 +110,17 @@ test "a permission request puts the thread on top and an answer clears it" {
 test "a slot reused for another thread ignores what its old engine still sends" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        for n in 0..app.SLOTS { s.threads.push(thread("z$n", "z", "C:\\a\\un", 0)) }
+        for n in 0..app.SLOTS { s.threads.push(thread("z$n", "z", "C:\\a\\alpha", 0)) }
         for n in 0..app.SLOTS {
             s.current = "z$n"
             let _ = send_text(mut s, "go")
             let _ = app.apply_event(mut s, n, .TurnEnd { error: "" })
         }
         s.current = "x"
-        let _ = send_text(mut s, "nouveau")
+        let _ = send_text(mut s, "new")
         assert (s.slot("x") ?? 9) == 0
         assert s.engines[0].stale == 1
-        let _ = app.apply_event(mut s, 0, .Text("ancien"))
+        let _ = app.apply_event(mut s, 0, .Text("old"))
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: app.EXITED })
         assert s.engines[0].stale == 0
         assert s.running("x")
@@ -128,30 +128,30 @@ test "a slot reused for another thread ignores what its old engine still sends" 
     }
 }
 
-test "a fifth working thread is refused, in French" {
+test "a fifth working thread is refused with an error" {
     provide { std.sys.SystemFs } {
         let s = fresh()
         for n in 0..app.SLOTS {
-            s.threads.push(thread("z$n", "z", "C:\\a\\un", 0))
+            s.threads.push(thread("z$n", "z", "C:\\a\\alpha", 0))
             s.current = "z$n"
             let _ = send_text(mut s, "go")
         }
         s.current = "x"
-        let _ = send_text(mut s, "trop")
+        let _ = send_text(mut s, "too many")
         assert !s.running("x")
         assert s.errors.lookup("x") is .Some(_)
-        assert s.composer.text == "trop"
+        assert s.composer.text == "too many"
     }
 }
 
 test "search ignores case and accents, grouping follows the project order" {
     let s = fresh()
-    s.search = "ete"
+    s.search = "cafe"
     let groups = app.groups(s)
     assert groups.len() == 1
-    assert groups[0].name == "un"
+    assert groups[0].name == "alpha"
     s.search = ""
-    assert app.groups(s)[1].name == "deux"
+    assert app.groups(s)[1].name == "beta"
     assert app.project_name("C:\\a\\b\\") == "b"
 }
 
@@ -178,7 +178,7 @@ test "a saved key leaves the field and only web links open" {
 
 test "diff counters skip the file headers, a revert names the diff it was read from" {
     provide { std.sys.SystemFs } {
-        let diff = app.demo_diff("meteo")
+        let diff = app.demo_diff("weather")
         let stat = app.diff_stat(diff)
         assert stat.files == 1
         assert stat.added == 6
@@ -186,7 +186,7 @@ test "diff counters skip the file headers, a revert names the diff it was read f
         let s = fresh()
         s.diff = diff.clone()
         let carried = false
-        for a in app.apply(mut s, .RevertHunk { file: "src/meteo.ts", hunk: 0 }) {
+        for a in app.apply(mut s, .RevertHunk { file: "src/weather.ts", hunk: 0 }) {
             if a is .Revert { cwd: _, file: _, hunk: _, seen } { carried = seen == diff }
         }
         assert carried
@@ -194,15 +194,15 @@ test "diff counters skip the file headers, a revert names the diff it was read f
 }
 
 test "usage label" {
-    assert app.usage_label(820, 0) == "820 jetons"
-    assert app.usage_label(12_450, 200_000) == "12,4 k jetons · 6 %"
+    assert app.usage_label(820, 0) == "820 tokens"
+    assert app.usage_label(12_450, 200_000) == "12.4 k tokens · 6%"
 }
 
 test "switching provider drops the engine and the Claude session" {
     provide { std.sys.SystemFs } {
         let s = fresh()
         s.threads[0].session = "claude-id"
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
         let _ = app.apply(mut s, .PickModel { provider: .OpenCodeGo, id: "kimi-k3" })
         assert s.threads[0].session == "x"
@@ -214,12 +214,12 @@ test "no engine starts in an untrusted folder; the draft stays until the user tr
     provide { std.sys.SystemFs } {
         let s = fresh()
         s.settings.trusted = []
-        for a in send_text(mut s, "salut") { assert !(a is .Start { .. }) }
+        for a in send_text(mut s, "hello") { assert !(a is .Start { .. }) }
         assert s.popup == .Some(.Trust)
-        assert s.composer.text == "salut"
-        let _ = app.apply(mut s, .TrustProject("C:\\ailleurs"))
+        assert s.composer.text == "hello"
+        let _ = app.apply(mut s, .TrustProject("C:\\elsewhere"))
         assert s.settings.trusted.is_empty()
-        let _ = app.apply(mut s, .TrustProject("C:\\a\\un"))
+        let _ = app.apply(mut s, .TrustProject("C:\\a\\alpha"))
         assert s.popup is .None
         let started = false
         for a in app.apply(mut s, .Send) { if a is .Start { .. } { started = true } }
@@ -230,7 +230,7 @@ test "no engine starts in an untrusted folder; the draft stays until the user tr
 test "the mode belongs to its thread; a new one is Manual whatever the others are" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         let out = app.apply_event(mut s, 0, .ModeChanged(.AcceptEdits))
         assert saves(out, "x")
         assert s.mode("x") == .AcceptEdits
@@ -240,14 +240,14 @@ test "the mode belongs to its thread; a new one is Manual whatever the others ar
         let _ = app.apply(mut s, .PickMode(.Plan))
         assert s.threads[0].mode == .AcceptEdits
         assert s.mode("y") == .Plan
-        let _ = app.apply(mut s, .NewThread("C:\\a\\un"))
+        let _ = app.apply(mut s, .NewThread("C:\\a\\alpha"))
         assert s.mode(s.current) == .Manual
         // Picked on the empty screen: for the next thread only.
         s.current = ""
         let _ = app.apply(mut s, .PickMode(.Plan))
-        let _ = app.apply(mut s, .NewThread("C:\\a\\un"))
+        let _ = app.apply(mut s, .NewThread("C:\\a\\alpha"))
         assert s.mode(s.current) == .Plan
-        let _ = app.apply(mut s, .NewThread("C:\\a\\un"))
+        let _ = app.apply(mut s, .NewThread("C:\\a\\alpha"))
         assert s.mode(s.current) == .Manual
     }
 }
@@ -255,13 +255,13 @@ test "the mode belongs to its thread; a new one is Manual whatever the others ar
 test "a finished tool is saved at once, and closing keeps what an engine was still saying" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         let _ = app.apply_event(mut s, 0, .ToolStart(contract.ToolCall { id: "c1", name: "bash", input: "{}", state: .Running, output: "", diff: "" }))
-        assert saves(app.apply_event(mut s, 0, .ToolEnd { id: "c1", ok: true, output: "fait", diff: "" }), "x")
+        assert saves(app.apply_event(mut s, 0, .ToolEnd { id: "c1", ok: true, output: "done", diff: "" }), "x")
         let events: Vec<std.sync.Channel<contract.Event>> = Vec.new_linear()
         defer std.Vec.drain_with(move events) { move ch => std.sync.Channel.release(move ch) }
         events.push_linear(std.sync.Channel.new(0))
-        let _ = events[0].send(.Text("la suite"))
+        let _ = events[0].send(.Text("the rest"))
         let cut = app.close_turns(mut s, events.view_of())
         assert cut.len() == 1
         assert cut[0] == "x"
@@ -273,12 +273,12 @@ test "a new key or address stops idle HTTP engines now, working ones after their
     provide { std.sys.SystemFs } {
         let s = fresh()
         let _ = app.apply(mut s, .PickModel { provider: .OpenGateway, id: "m" })
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         for a in app.apply(mut s, .SetBaseUrl("http://127.0.0.1:9/v1")) { assert !(a is .Tell { .. }) }
         assert shuts(app.apply_event(mut s, 0, .TurnEnd { error: "" }))
         assert s.slot("x") is .None
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: app.EXITED })
-        let _ = send_text(mut s, "deux")
+        let _ = send_text(mut s, "two")
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
         assert shuts(app.apply(mut s, .RemoveKey(.OpenGateway)))
         assert s.slot("x") is .None
@@ -301,7 +301,7 @@ test "a revert that deletes runs only once confirmed" {
     provide { std.sys.SystemFs } {
         let s = fresh()
         for a in app.apply(mut s, .ConfirmRevert) { assert !(a is .Revert { .. }) }
-        s.revert = .Some(app.Revert { cwd: "C:\\a\\un", file: "neuf.txt", hunk: 0, seen: "d" })
+        s.revert = .Some(app.Revert { cwd: "C:\\a\\alpha", file: "new.txt", hunk: 0, seen: "d" })
         s.popup = .Some(.ConfirmRevert)
         let confirmed = false
         for a in app.apply(mut s, .ConfirmRevert) { if a is .Revert { confirmed: true, .. } { confirmed = true } }
@@ -311,13 +311,13 @@ test "a revert that deletes runs only once confirmed" {
 }
 
 test "a path wraps after a separator, not inside a name" {
-    let lines = app.wrap_path("C:\\dossier\\projet", 12.0, { piece => piece.len.to_f32() })
+    let lines = app.wrap_path("C:\\reports\\project", 12.0, { piece => piece.len.to_f32() })
     assert lines.len() == 2
     assert lines[0].end == 11
-    assert app.wrap_path("C:\\unnomvraimenttroplong", 10.0, { piece => piece.len.to_f32() }).len() > 1
+    assert app.wrap_path("C:\\averyverylongfoldername", 10.0, { piece => piece.len.to_f32() }).len() > 1
     // Accented names must not be cut inside a character.
     for width in [1.0f32, 4.0, 7.0, 100.0] {
-        let path = "C:\\été à çöté\\nouveau é.txt"
+        let path = "C:\\café\\naïve\\résumé.txt"
         let joined = ""
         for l in app.wrap_path(path, width, { piece => piece.len.to_f32() }) { joined.push(path[l.start..l.end].clone()) }
         assert joined == path
@@ -344,9 +344,9 @@ fn shuts(actions: Vec<app.Action>) -> bool {
 test "an engine sentence is shown as it is, a bare error gets the advice" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
-        let _ = app.apply_event(mut s, 0, .TurnEnd { error: "Aucune clé API." })
-        assert s.errors.lookup("x") == .Some("La réponse a échoué : Aucune clé API.")
+        let _ = send_text(mut s, "one")
+        let _ = app.apply_event(mut s, 0, .TurnEnd { error: "No API key." })
+        assert s.errors.lookup("x") == .Some("The response failed: No API key.")
     }
 }
 
@@ -363,7 +363,7 @@ fn call_state(s: app.State, m: u64) -> contract.ToolState {
 test "a card dies with its engine, and never answers for the next one" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         waits(mut s)
         let old = card_key(s.asks[0])
         // Another provider, then back.
@@ -372,12 +372,12 @@ test "a card dies with its engine, and never answers for the next one" {
         assert call_state(s, 1) is .Failed
         let _ = app.apply(mut s, .PickModel { provider: .Claude, id: "sonnet" })
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: app.EXITED })
-        let _ = send_text(mut s, "deux")
+        let _ = send_text(mut s, "two")
         // The new engine reuses the old ids.
         waits(mut s)
         for a in app.apply(mut s, .Answer { request: old, allow: true, always: false }) { assert !(a is .Tell { .. }) }
         assert s.waiting("x")
-        let _ = app.apply_event(mut s, 0, .ToolEnd { id: "c1", ok: true, output: "fait", diff: "" })
+        let _ = app.apply_event(mut s, 0, .ToolEnd { id: "c1", ok: true, output: "done", diff: "" })
         assert call_state(s, 3) is .Done
         assert call_state(s, 1) is .Failed
     }
@@ -386,12 +386,12 @@ test "a card dies with its engine, and never answers for the next one" {
 test "an engine that stops or a closed window leaves no card and no open call" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         waits(mut s)
         let _ = app.apply_event(mut s, 0, .TurnEnd { error: app.EXITED })
         assert !s.waiting("x")
         assert call_state(s, 1) is .Failed
-        let _ = send_text(mut s, "deux")
+        let _ = send_text(mut s, "two")
         waits(mut s)
         let events: Vec<std.sync.Channel<contract.Event>> = Vec.new_linear()
         defer std.Vec.drain_with(move events) { move ch => std.sync.Channel.release(move ch) }
@@ -407,17 +407,17 @@ test "no git runs in a project the user has not trusted, and the diff can ask fo
         let s = fresh()
         s.settings.trusted = []
         s.diff = "+a"
-        assert s.git_request("C:\\a\\un", .Diff("C:\\a\\un")) is .None
-        assert s.git_request("C:\\a\\un", .Revert { cwd: "C:\\a\\un", file: "f", hunk: 0, seen: "d", confirmed: true }) is .None
+        assert s.git_request("C:\\a\\alpha", .Diff("C:\\a\\alpha")) is .None
+        assert s.git_request("C:\\a\\alpha", .Revert { cwd: "C:\\a\\alpha", file: "f", hunk: 0, seen: "d", confirmed: true }) is .None
         assert s.untrusted
         assert s.diff == ""
         let _ = app.apply(mut s, .OpenPopup(.Trust))
         assert s.popup == .Some(.Trust)
-        assert s.trust == "C:\\a\\un"
+        assert s.trust == "C:\\a\\alpha"
         let again = false
-        for a in app.apply(mut s, .TrustProject("C:\\a\\un")) { if a is .Diff(_) { again = true } }
+        for a in app.apply(mut s, .TrustProject("C:\\a\\alpha")) { if a is .Diff(_) { again = true } }
         assert again
-        assert s.git_request("C:\\a\\un", .Diff("C:\\a\\un")) is .Some(_)
+        assert s.git_request("C:\\a\\alpha", .Diff("C:\\a\\alpha")) is .Some(_)
         assert !s.untrusted
     }
 }
@@ -426,7 +426,7 @@ test "text being received is saved every few seconds, not at each fragment" {
     provide { std.sys.SystemFs } {
         let s = fresh()
         s.now = 100
-        let _ = send_text(mut s, "un")
+        let _ = send_text(mut s, "one")
         assert !saves(app.apply_event(mut s, 0, .Text("a")), "x")
         s.now = 102
         assert !saves(app.apply_event(mut s, 0, .Reasoning("b")), "x")
@@ -450,7 +450,7 @@ test "trust taken back in the settings file starts and resumes nothing" {
             s.settings.projects = [root.clone()]
             s.settings.trusted = []
             s.threads[0].cwd = root.clone()
-            s.composer.insert("un")
+            s.composer.insert("one")
             let _ = app.handle(mut s, .B(.Send))
             let _ = app.handle(mut s, .B(.TrustProject(root.clone())))
             assert tools.save_settings(s.settings)
@@ -465,10 +465,10 @@ test "trust taken back in the settings file starts and resumes nothing" {
             }
             assert !s.waiting("x")
             assert s.slot("x") is .None
-            s.composer.insert("deux")
+            s.composer.insert("two")
             assert !starts(app.handle(mut s, .Input { field: .Composer, op: .Submit }))
             assert s.popup == .Some(.Trust)
-            assert s.composer.text == "deux"
+            assert s.composer.text == "two"
             assert s.git_request(root, .Diff(root.clone())) is .None
         }
     }

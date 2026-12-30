@@ -121,7 +121,7 @@ fn plan_refuses(tool: str) -> bool {
     }
 }
 
-priv const PLAN_REFUSAL: str = "Mode Plan : aucune modification ni commande."
+priv const PLAN_REFUSAL: str = "Plan mode: no edits or commands."
 
 /// Takes back the cards already on screen that Plan would refuse.
 fn withdraw_for_plan(mut st: claude.State) {
@@ -165,7 +165,7 @@ pub fn command(mut st: claude.State, move cmd: contract.Command) {
         .Answer { request, allow, always } => {
             let .Some(ask) = st.asks.remove(request) else { return }
             if !allow {
-                deny(mut st, request, "L'utilisateur a refusé cette action.")
+                deny(mut st, request, "The user denied this action.")
                 return
             }
             let extra = if always && !ask.remember.is_empty() { ",\"updatedPermissions\":${ask.remember}" } else { "" }
@@ -187,7 +187,7 @@ pub fn command(mut st: claude.State, move cmd: contract.Command) {
         }
         .SetModel(model) => {
             if !claude.valid_model(model) {
-                st.emit.push(.TurnEnd { error: "le nom du modèle est invalide" })
+                st.emit.push(.TurnEnd { error: "Invalid model name" })
                 return
             }
             st.model = model.clone()
@@ -205,7 +205,7 @@ pub fn died(mut st: claude.State, stderr: str) {
     if !st.busy { return }
     if signed_out_text(stderr) {
         st.emit.push(.SignedOut(.Claude))
-        claude.end_turn(mut st, "Claude Code n'est pas connecté")
+        claude.end_turn(mut st, "Claude Code is not signed in")
         return
     }
     if !st.why.is_empty() {
@@ -215,7 +215,7 @@ pub fn died(mut st: claude.State, stderr: str) {
     let last = ""
     for line in stderr.lines() { if !line.trim().is_empty() { last = line.trim().clone() } }
     let detail = if last.is_empty() { "" } else { " (${clip(last, 200)})" }
-    claude.end_turn(mut st, "Claude Code s'est arrêté de façon inattendue$detail")
+    claude.end_turn(mut st, "Claude Code stopped unexpectedly$detail")
 }
 
 fn clip(text: str, max: u64) -> str {
@@ -297,7 +297,7 @@ fn on_response(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad
             st.queued = []
             let _ = try { reported_mode(mut st, response.field("response")?.str_or("current_permission_mode", "")?) }
         } else {
-            st.why = "Claude Code a refusé de démarrer la session"
+            st.why = "Claude Code refused to start the session"
             st.drop = true
         }
         return
@@ -305,7 +305,7 @@ fn on_response(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad
     if id.starts_with("mode_") && st.mode_pending > 0 { st.mode_pending -= 1 }
     if !ok && (id.starts_with("mode_") || id.starts_with("model_")) {
         // The window now shows a setting the CLI does not have: restart it with the right flags.
-        st.why = "Claude Code a refusé le changement de réglage, renvoyez le message"
+        st.why = "Claude Code refused the setting change, send the message again"
         st.drop = true
     }
 }
@@ -328,7 +328,7 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
     }
     let tool = ask.str_or("tool_name", "")?
     if tool == "AskUserQuestion" {
-        deny(mut st, id, "Cette application ne peut pas afficher de formulaire. Posez votre question en texte simple dans votre réponse.")
+        deny(mut st, id, "This app cannot display forms. Ask your question in plain text in your response.")
         return
     }
     // A request can cross the switch to Plan on its way here.
@@ -506,17 +506,17 @@ fn on_result(mut st: claude.State, root: std.json.Cursor) {
             }
         }
     }
-    if text.is_empty() { text = try { root.str_or("subtype", "erreur inconnue")? } catch { _ => "erreur inconnue" } }
+    if text.is_empty() { text = try { root.str_or("subtype", "unknown error")? } catch { _ => "unknown error" } }
     st.busy = true
     if st.signed_out || signed_out_text(text) {
         st.emit.push(.SignedOut(.Claude))
         // A fresh process after signing in.
         st.drop = true
-        claude.end_turn(mut st, "Claude Code n'est pas connecté")
+        claude.end_turn(mut st, "Claude Code is not signed in")
     } else if text.contains("No conversation found") {
         st.session = ""
         st.drop = true
-        claude.end_turn(mut st, "la session précédente est introuvable, le prochain message en ouvrira une nouvelle")
+        claude.end_turn(mut st, "The previous session could not be found, the next message will start a new one")
     } else {
         claude.end_turn(mut st, clip(text, 300))
     }

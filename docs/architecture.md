@@ -14,7 +14,7 @@ Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread
 ## Conventions
 - Pinned to Blood 0.0.26. Prefer Blood's own packages (`md`, `syntax`, `diff`, `ui.kit`...) over new code.
 - FFI is provided only in `main` and in tests; every dependency that reaches it needs `allow_ffi: true`.
-- Code in English, interface text in French.
+- Code and interface text in English.
 - Every non-trivial rule or parser has a `test`. From `src/`: `blood check`, `blood test`, `blood build app.main -o Tarocco.exe`.
 
 ## Security rules

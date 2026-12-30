@@ -300,8 +300,8 @@ test "git diff and hunk revert" {
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.path(td)
         let p = "$root\\repo"
-        let name = "dossier é/mon fichier.txt"
-        let file = "$p\\dossier é\\mon fichier.txt"
+        let name = "folder é/my file.txt"
+        let file = "$p\\folder é\\my file.txt"
         repo(p)?
         put(file, numbered([], "\n"))?
         put("$p\\gone.txt", "bye\n")?
@@ -318,8 +318,8 @@ test "git diff and hunk revert" {
             assert shown.contains("diff --git a/new file é.txt b/new file é.txt") && shown.contains("+hello")
             assert shown.contains("-bye")
 
-            std.test.assert_eq("no such hunk", revert_hunk(p, name, 9), "Ce bloc n'existe plus.")
-            assert revert_hunk(p, "..\\outside.txt", 0).starts_with("Chemin refusé")
+            std.test.assert_eq("no such hunk", revert_hunk(p, name, 9), "This hunk no longer exists.")
+            assert revert_hunk(p, "..\\outside.txt", 0).starts_with("Refused path")
             std.test.assert_eq("second hunk", revert_hunk(p, name, 1), "")
             std.test.assert_eq("only hunk 2", get(file)?, numbered([2], "\n"))
             std.test.assert_eq("deleted file", revert_hunk(p, "gone.txt", 0), "")
@@ -330,9 +330,9 @@ test "git diff and hunk revert" {
 
             // From a subfolder of the repository, paths are relative to it.
             put(file, numbered([3], "\n"))?
-            let sub = "$p\\dossier é"
-            assert git_diff(sub).contains("diff --git a/mon fichier.txt b/mon fichier.txt")
-            std.test.assert_eq("subfolder", revert_hunk(sub, "mon fichier.txt", 0), "")
+            let sub = "$p\\folder é"
+            assert git_diff(sub).contains("diff --git a/my file.txt b/my file.txt")
+            std.test.assert_eq("subfolder", revert_hunk(sub, "my file.txt", 0), "")
             assert get(file)? == numbered([], "\n")
         }
     }
@@ -410,7 +410,7 @@ priv fn sample_thread() -> tools.Thread {
     let tool = contract.ToolCall { id: "c1", name: "write", input: "{}", state: .Done, output: "ok", diff: "d" }
     let parts: Vec<contract.Part> = [.Reasoning("why"), .Text("é \"q\"\n"), .Tool(move tool)]
     let messages: Vec<contract.Message> = [contract.Message { role: .Assistant, parts }]
-    Thread { id: "t-1", title: "Essai é", cwd: "C:\\p", provider: .OpenGateway, model: "m", session: "s", archived: true, updated: 42, messages, mode: .Plan }
+    Thread { id: "t-1", title: "Test é", cwd: "C:\\p", provider: .OpenGateway, model: "m", session: "s", archived: true, updated: 42, messages, mode: .Plan }
 }
 
 test "settings, threads and corrupt files" {
@@ -434,7 +434,7 @@ test "settings, threads and corrupt files" {
             assert save_thread(sample_thread())
             let threads = load_threads()
             assert threads.len() == 1
-            assert threads[0].title == "Essai é" && threads[0].provider == .OpenGateway && threads[0].updated == 42
+            assert threads[0].title == "Test é" && threads[0].provider == .OpenGateway && threads[0].updated == 42
             assert threads[0].messages[0].parts.len() == 3 && threads[0].mode == .Plan
             // An older file has no mode, a damaged one an odd value: Manual, and the thread is kept.
             for text in ["{\"id\":\"t-1\"}", "{\"id\":\"t-1\",\"mode\":7}", "{\"id\":\"t-1\",\"mode\":\"yolo\"}"] {
@@ -520,6 +520,32 @@ test "DPAPI round trip with a made-up value" {
     }
 }
 
+test "MCP servers are saved encrypted; the new settings lists survive, old files still load" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Dpapi } {
+        let td = std.r#test.TempDir.with_prefix("ba_servers")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        provide { std.sys.Env.Fixed(fake_env(root)?) } {
+            let dir = "$root\\appdata\\BloodAgent"
+            let text = "{\"mcpServers\":{\"é\":{\"env\":{\"TOKEN\":\"made-up-token-42\"}}}}"
+            assert load_servers() == ""
+            assert save_servers(text) && load_servers() == text
+            assert !std.text.from_utf8_lossy(std.sys.Fs.read("$dir\\servers.bin")?.view_of()).contains("made-up-token")
+            assert save_servers("") && !exists("$dir\\servers.bin") && load_servers() == ""
+
+            put("$dir\\settings.json", "{\"model\":\"m\",\"trusted\":[\"C:\\\\p\"]}")?
+            let s = load_settings()
+            assert s.trusted.len() == 1 && s.approved_servers.is_empty() && s.skills_off.is_empty()
+            s.approved_servers.push("abc123")
+            s.skills_off.push("review")
+            assert save_settings(s)
+            let back = load_settings()
+            assert back.approved_servers.len() == 1 && back.approved_servers[0] == "abc123"
+            assert back.skills_off.len() == 1 && back.skills_off[0] == "review" && back.trusted.len() == 1 && back.model == "m"
+        }
+    }
+}
+
 // The engine runs in a forked worker: `verdict`, `call` and `spec` must be usable there.
 test "tools work from a forked task" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
@@ -580,7 +606,7 @@ test "git: a configuration that cannot be neutralised gives no diff and says why
             sh(p, "git diff > nul 2>&1 & exit 0")?
             assert exists(marker)
             std.sys.Fs.remove(marker)?
-            assert git_diff(p) == "" && diff_problem(p).starts_with("Diff désactivé")
+            assert git_diff(p) == "" && diff_problem(p).starts_with("Diff disabled")
             assert !exists(marker)
         }
 
@@ -588,12 +614,12 @@ test "git: a configuration that cannot be neutralised gives no diff and says why
         changed_repo(included)?
         assert diff_problem(included) == "" && git_diff(included) != ""
         add_config(included, "[include]\n\tpath = \\\\\\\\127.0.0.1\\\\nope\\\\config\n")?
-        assert git_diff(included) == "" && diff_problem(included).contains("inclut")
+        assert git_diff(included) == "" && diff_problem(included).contains("includes another file")
 
         let borrowing = "$root\\borrowing"
         changed_repo(borrowing)?
         put("$borrowing\\.git\\objects\\info\\alternates", "//127.0.0.1/nope/objects\n")?
-        assert git_diff(borrowing) == "" && diff_problem(borrowing).contains("objets")
+        assert git_diff(borrowing) == "" && diff_problem(borrowing).contains("borrows")
 
         for gitdir in ["\\\\127.0.0.1\\nope\\git", "//127.0.0.1/nope/git"] {
             let pointed = "$root\\pointed"
@@ -689,7 +715,7 @@ test "preview shows what write and edit would change, and changes nothing" {
         let long = ""
         for i in 0..20000u64 { long.push("row $i\\n") }
         let big = preview("write", "{\"path\":\"big.txt\",\"content\":\"$long\"}", p)
-        assert big.len() < 101_000 && big.contains("+row 0\n") && big.ends_with("n'est pas montrée.\n")
+        assert big.len() < 101_000 && big.contains("+row 0\n") && big.ends_with("changes are not shown.\n")
     }
 }
 

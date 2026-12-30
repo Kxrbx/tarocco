@@ -1,28 +1,28 @@
 // Server-sent events: bytes in, `data` payloads out. Lines are decoded only once complete, so a
 // chunk may cut anywhere, even inside a UTF-8 character.
-namespace llm
+namespace net
 
-struct Sse {
+pub struct Sse {
     line: std.bytes.Bytes
     data: str
     pending: bool
 }
 
-struct BadStream {}
+pub struct BadStream {}
 
-fn sse_new() -> llm.Sse { llm.Sse { line: std.bytes.Bytes.new(), data: "", pending: false } }
+pub fn sse_new() -> net.Sse { net.Sse { line: std.bytes.Bytes.new(), data: "", pending: false } }
 
-fn sse_feed(mut p: llm.Sse, chunk: [u8], mut out: Vec<str>) fails { llm.BadStream } {
+pub fn sse_feed(mut p: net.Sse, chunk: [u8], mut out: Vec<str>) fails { net.BadStream } {
     for b in chunk {
         if b != '\n' {
-            if p.line.len() >= 8_000_000 { fail llm.BadStream {} }
+            if p.line.len() >= 8_000_000 { fail net.BadStream {} }
             p.line.push_byte(b)
             continue
         }
         let raw = p.line.view_of()
         let n = raw.len()
         if n > 0 && raw[n - 1] == '\r' { n -= 1 }
-        let line = try { std.text.from_utf8_slice(raw[0..n])? } catch { _ => fail llm.BadStream {} }
+        let line = try { std.text.from_utf8_slice(raw[0..n])? } catch { _ => fail net.BadStream {} }
         p.line.clear()
         if line.is_empty() {
             if p.pending { out.push(p.data.clone()) }

@@ -10,10 +10,14 @@ pub enum Msg {
     Tick
     ThemePoll
     Boot
+    /// MCP servers and skills.
+    Ext(app.Ext)
+    /// Tab in the composer while the `/` menu is open.
+    Complete
 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Composer, GoKey, GatewayKey, Cancel, Confirm }
+pub enum Field { Composer, GoKey, GatewayKey, Cancel, Confirm, Vars, Config }
 
 /// An edit of one of our own text areas.
 pub enum Op {
@@ -38,6 +42,9 @@ pub enum Action {
     Tell { slot: u64, cmd: contract.Command }
     SaveThread(str)
     SaveSettings
+    SaveServers
+    /// Reads the skills and `.mcp.json` of a folder.
+    Extras(str)
     Models
     ClaudeStatus
     SignIn
@@ -53,7 +60,7 @@ pub enum Action {
 }
 
 @derive(Eq, Show)
-pub enum FocusAt { Composer, Palette, GoKey, DialogCancel, Rename(str) }
+pub enum FocusAt { Composer, Palette, GoKey, DialogCancel, Rename(str), Page }
 
 /// A revert waiting for the user because it deletes a file.
 pub struct Revert { cwd: str, file: str, hunk: u64, seen: str }
@@ -156,6 +163,22 @@ pub struct State {
     notice_ticks: u8 = 0
     clip_out: Option<str> = .None
     clip_in: Option<app.Field> = .None
+    /// The user's MCP servers.
+    servers: Vec<contract.Server> = []
+    /// Those the folder on screen declares, when it is trusted.
+    declared: Vec<app.Declared> = []
+    /// Project servers declined since the start.
+    refused: Vec<str> = []
+    status: Vec<app.ServerStatus> = []
+    /// Skills of the user and of the folder on screen.
+    skills: Vec<contract.Skill> = []
+    page: blocks.Page = .General
+    form: app.ServerForm = app.ServerForm {}
+    /// The server `Popup.ConfirmRemove` is asking about.
+    removing: str = ""
+    slash_ix: u64 = 0
+    /// The composer text the `/` menu was closed on with Escape.
+    slash_off: str = ""
 }
 
 pub fn State.new(move settings: tools.Settings) -> app.State {
@@ -261,16 +284,24 @@ fn shutdown(mut s: app.State, slot: u64, mut out: Vec<app.Action>) {
     out.push(.Tell { slot, cmd: .Interrupt })
     out.push(.Tell { slot, cmd: .Shutdown })
     end_turn(mut s, s.engines[slot].thread.clone())
+    drop_status(mut s, s.engines[slot].thread.clone())
     s.engines[slot].thread = ""
     s.engines[slot].running = false
     s.engines[slot].outdated = false
     s.engines[slot].stale += 1
 }
 
-/// After a key or address change: idle HTTP engines stop now, working ones after their turn.
-fn restart_http(mut s: app.State, mut out: Vec<app.Action>) {
+/// The servers of an engine that is gone are stopped.
+fn drop_status(mut s: app.State, thread: str) {
+    let all = std.mem.replace(mut s.status, [])
+    for x in move all { if x.thread != thread { s.status.push(move x) } }
+}
+
+/// After a change an engine only reads when it starts: idle engines stop now, working ones after
+/// their turn. A key or address concerns the HTTP ones; servers and skills, `claude_too`.
+fn restart(mut s: app.State, claude_too: bool, mut out: Vec<app.Action>) {
     for n in 0..s.engines.len() {
-        if s.engines[n].thread.is_empty() || s.engines[n].provider == .Claude { continue }
+        if s.engines[n].thread.is_empty() || (!claude_too && s.engines[n].provider == .Claude) { continue }
         // Waiting for a permission is still the same turn: `running` covers it.
         if s.engines[n].running { s.engines[n].outdated = true }
         else { shutdown(mut s, n, mut out) }
@@ -295,7 +326,7 @@ pub fn close_turns(mut s: app.State, events: [std.sync.Channel<contract.Event>])
 
 // ---- Text helpers -------------------------------------------------------------------------
 
-/// Lower case without French accents, for search.
+/// Lower case without accents, for search.
 pub fn fold_text(text: str) -> str {
     let out = std.text.lower(text)
     for p in [("é", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"), ("à", "a"), ("â", "a"), ("î", "i"), ("ï", "i"), ("ô", "o"), ("ù", "u"), ("û", "u"), ("ü", "u"), ("ç", "c")] {
@@ -359,8 +390,8 @@ pub fn provider_name(p: contract.Provider) -> str {
 
 pub fn mode_name(m: contract.Mode) -> str {
     match m {
-        .Manual => "Manuel"
-        .AcceptEdits => "Accepter les modifications"
+        .Manual => "Manual"
+        .AcceptEdits => "Accept edits"
         .Plan => "Plan"
     }
 }
@@ -409,7 +440,7 @@ fn by_date(s: app.State, mut rows: Vec<u64>) {
     }
 }
 
-/// "M'attendent" first when a thread waits for a permission, then one group per project.
+/// "Waiting for you" first when a thread waits for a permission, then one group per project.
 pub fn groups(s: app.State) -> Vec<app.Group> {
     let out: Vec<app.Group> = []
     let waiting: Vec<u64> = []
@@ -425,7 +456,7 @@ pub fn groups(s: app.State) -> Vec<app.Group> {
     }
     if !waiting.is_empty() {
         by_date(s, mut waiting)
-        out.push(app.Group { name: "M'attendent", cwd: "", rows: move waiting })
+        out.push(app.Group { name: "Waiting for you", cwd: "", rows: move waiting })
     }
     for p in projects {
         let rows: Vec<u64> = []
@@ -467,21 +498,30 @@ fn add(mut out: Vec<app.Command>, query: str, label: str, keys: str, move msg: b
 pub fn commands(s: app.State) -> Vec<app.Command> {
     let out: Vec<app.Command> = []
     let q = s.palette.clone()
-    add(mut out, q, "Nouveau fil", "Ctrl+N", .ToggleFold("app:new"))
-    add(mut out, q, "Changer de modèle", "Ctrl+Maj+I", .OpenPopup(.Models))
-    add(mut out, q, "Changer de mode", "Ctrl+Maj+M", .OpenPopup(.Modes))
-    add(mut out, q, "Afficher le diff", "Ctrl+Maj+D", .ShowTab(.Diff))
-    add(mut out, q, "Afficher le chat", "", .ShowTab(.Chat))
-    add(mut out, q, "Afficher ou replier la barre latérale", "Ctrl+B", .ToggleSidebar)
-    add(mut out, q, "Ajouter un projet", "", .AddProject)
-    add(mut out, q, "Réglages", "", .OpenPopup(.Settings))
-    add(mut out, q, "Thème clair", "", .SetTheme(.Light))
-    add(mut out, q, "Thème sombre", "", .SetTheme(.Dark))
-    add(mut out, q, "Thème du système", "", .SetTheme(.System))
+    add(mut out, q, "New thread", "Ctrl+N", .ToggleFold("app:new"))
+    add(mut out, q, "Change model", "Ctrl+Shift+I", .OpenPopup(.Models))
+    add(mut out, q, "Change mode", "Ctrl+Shift+M", .OpenPopup(.Modes))
+    add(mut out, q, "Show diff", "Ctrl+Shift+D", .ShowTab(.Diff))
+    add(mut out, q, "Show chat", "", .ShowTab(.Chat))
+    add(mut out, q, "Toggle sidebar", "Ctrl+B", .ToggleSidebar)
+    add(mut out, q, "Add project", "", .AddProject)
+    add(mut out, q, "Settings", "", .OpenPopup(.Settings))
+    add(mut out, q, "MCP servers", "", .OpenSettings(.Servers))
+    add(mut out, q, "Skills", "", .OpenSettings(.Skills))
+    add(mut out, q, "Light theme", "", .SetTheme(.Light))
+    add(mut out, q, "Dark theme", "", .SetTheme(.Dark))
+    add(mut out, q, "System theme", "", .SetTheme(.System))
     for t in s.threads {
         if t.archived || out.len() >= 12 { continue }
-        let label = "Ouvrir : ${t.title}"
+        let label = "Open: ${t.title}"
         add(mut out, q, label, app.project_name(t.cwd), .OpenThread(t.id.clone()))
+    }
+    // Skills only once something is typed: the list would be too long.
+    if !q.is_empty() {
+        for k in s.skills {
+            if !app.offered(s, k) || out.len() >= 12 { continue }
+            add(mut out, q, "Skill: /${k.name}", "", .UseSkill(k.name.clone()))
+        }
     }
     out
 }
@@ -519,10 +559,10 @@ pub fn context_window(s: app.State) -> u64 {
     0
 }
 
-/// "820 jetons", "12,4 k jetons", with the share of the window when it is known.
+/// "820 tokens", "12.4 k tokens", with the share of the window when it is known.
 pub fn usage_label(used: u64, window: u64) -> str {
-    let out: str = if used < 1000 { "$used jetons" } else { "${used / 1000},${used % 1000 / 100} k jetons" }
-    if window > 0 { out.push(" · ${used * 100 / window} %") }
+    let out: str = if used < 1000 { "$used tokens" } else { "${used / 1000}.${used % 1000 / 100} k tokens" }
+    if window > 0 { out.push(" · ${used * 100 / window}%") }
     out
 }
 
@@ -601,7 +641,7 @@ pub fn close_tools(mut s: app.State, i: u64) {
             if move open is .Some(c) {
                 s.threads[i].messages[m].parts[p] = .Tool(contract.ToolCall {
                     id: c.id.clone(), name: c.name.clone(), input: c.input.clone(), state: .Failed
-                    output: "Interrompu avant d'avoir rendu son résultat.", diff: c.diff.clone()
+                    output: "Interrupted before it returned a result.", diff: c.diff.clone()
                 })
             }
         }
@@ -632,10 +672,11 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
     let .Some(i) = s.thread(thread) else { return out }
     if exited {
         if s.engines[slot].running && s.errors.lookup(thread) is .None {
-            s.errors.insert(thread.clone(), "Le moteur s'est arrêté. Renvoyez votre message pour le relancer.")
+            s.errors.insert(thread.clone(), "The engine stopped. Send your message again to restart it.")
         }
         s.engines[slot].running = false
         s.engines[slot].thread = ""
+        drop_status(mut s, thread.clone())
         end_turn(mut s, thread.clone())
         out.push(.SaveThread(thread))
         return out
@@ -673,17 +714,23 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
             s.threads[i].mode = mode
             out.push(.SaveThread(thread.clone()))
         }
+        // Shown in the settings by round 5.
+        .Server { name, state, tools, error } => {
+            let all = std.mem.replace(mut s.status, [])
+            for x in move all { if x.thread != thread || x.name != name { s.status.push(move x) } }
+            s.status.push(app.ServerStatus { thread: thread.clone(), name: name.clone(), state, tools, error: error.clone() })
+        }
         .SignedOut(p) => {
             if p == .Claude { s.claude = 2 }
-            s.errors.insert(thread.clone(), "Vous n'êtes pas connecté à ${app.provider_name(p)}. Ouvrez les réglages pour vous connecter, puis renvoyez le message.")
+            s.errors.insert(thread.clone(), "You are not connected to ${app.provider_name(p)}. Open settings to connect, then send your message again.")
         }
         .TurnEnd { error } => {
             s.engines[slot].running = false
             end_turn(mut s, thread.clone())
             if !error.is_empty() && s.errors.lookup(thread) is .None {
                 // A full sentence from the engine already says what to do.
-                let said = if error.ends_with(".") { error.clone() } else { "$error. Vérifiez la connexion et le modèle, puis renvoyez le message." }
-                s.errors.insert(thread.clone(), "La réponse a échoué : $said")
+                let said = if error.ends_with(".") { error.clone() } else { "$error. Check your connection and model, then send your message again." }
+                s.errors.insert(thread.clone(), "The response failed: $said")
             }
             out.push(.SaveThread(thread.clone()))
             out.push(.Diff(s.threads[i].cwd.clone()))
@@ -704,7 +751,7 @@ fn new_thread(mut s: app.State, cwd: str, mut out: Vec<app.Action>) {
     s.seq += 1
     let id = "t${s.now}-${s.seq}"
     s.threads.push(tools.Thread {
-        id: id.clone(), title: "Nouveau fil", cwd: cwd.clone()
+        id: id.clone(), title: "New thread", cwd: cwd.clone()
         provider: s.settings.provider, model: s.settings.model.clone()
         session: if s.settings.provider == .Claude { "" } else { id.clone() }
         archived: false, updated: s.now, messages: []
@@ -727,7 +774,9 @@ fn open_thread(mut s: app.State, id: str, mut out: Vec<app.Action>) {
     s.diff_error = ""
     s.diff_problem = ""
     s.untrusted = false
+    s.declared = []
     out.push(.Diff(s.threads[i].cwd.clone()))
+    out.push(.Extras(s.threads[i].cwd.clone()))
     out.push(.Focus(.Composer))
 }
 
@@ -755,7 +804,7 @@ fn send_message(mut s: app.State, mut out: Vec<app.Action>) needs { std.sys.Fs }
         .Some(n) => n
         .None => {
             let .Some(n) = app.pick_slot(s) else {
-                s.errors.insert(id.clone(), "Quatre fils travaillent déjà. Attendez la fin de l'un d'eux ou arrêtez-le.")
+                s.errors.insert(id.clone(), "Four threads are already running. Wait for one to finish or stop it.")
                 return
             }
             if !s.engines[n].thread.is_empty() { shutdown(mut s, n, mut out) }
@@ -796,9 +845,11 @@ fn send_message(mut s: app.State, mut out: Vec<app.Action>) needs { std.sys.Fs }
     s.tab = .Chat
     out.push(.Tell { slot, cmd: .Send(text) })
     out.push(.SaveThread(id))
+    // A `.mcp.json` edited since the thread was opened shows its card again.
+    out.push(.Extras(s.threads[i].cwd.clone()))
 }
 
-/// Opens the trust question for `cwd`, "Annuler" focused.
+/// Opens the trust question for `cwd`, Cancel focused.
 pub fn ask_trust(mut s: app.State, cwd: str, mut out: Vec<app.Action>) {
     s.trust = cwd.clone()
     s.folds = []
@@ -809,7 +860,14 @@ pub fn ask_trust(mut s: app.State, cwd: str, mut out: Vec<app.Action>) {
 }
 
 fn close_popup(mut s: app.State, mut out: Vec<app.Action>) {
+    // The question was asked from Settings: go back there.
+    if s.popup is .Some(.ConfirmRemove) {
+        s.popup = .Some(.Settings)
+        return
+    }
     if s.popup is .Some(.Settings) {
+        // Nothing typed in the server form, secrets included, outlives the panel.
+        s.form = app.ServerForm {}
         if app.valid_base_url(s.settings.gateway_url) { out.push(.SaveSettings) }
         out.push(.Models)
         s.go_key.clear()
@@ -832,7 +890,8 @@ fn open_popup(mut s: app.State, p: blocks.Popup, mut out: Vec<app.Action>) {
         }
         .Settings => {
             out.push(.ClaudeStatus)
-            out.push(.Focus(.GoKey))
+            out.push(.Extras(app.here(s)))
+            out.push(.Focus(if s.page == .General { .GoKey } else { .Page }))
         }
         _ => {}
     }
@@ -907,6 +966,7 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
                 out.push(.SaveSettings)
                 // The diff held back until now.
                 if s.thread(s.current) is .Some(i) { out.push(.Diff(s.threads[i].cwd.clone())) }
+                out.push(.Extras(app.here(s)))
                 close_popup(mut s, mut out)
             }
         }
@@ -954,7 +1014,20 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
                 let cwd = s.threads[i].cwd.clone()
                 app.ask_trust(mut s, cwd, mut out)
             }
-        } else { open_popup(mut s, p, mut out) }
+        } else {
+            if p == .Settings { s.page = .General }
+            open_popup(mut s, p, mut out)
+        }
+        .OpenSettings(page) => {
+            s.page = page
+            s.form = app.ServerForm {}
+            if s.popup == .Some(.Settings) { out.push(.Extras(app.here(s))) }
+            else { open_popup(mut s, .Settings, mut out) }
+        }
+        .UseSkill(name) => {
+            app.use_skill(mut s, name)
+            close_popup(mut s, mut out)
+        }
         .ClosePopup => close_popup(mut s, mut out)
         .PaletteQuery(q) => {
             s.palette = q.clone()
@@ -997,7 +1070,7 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
             }
         }
         // The change is already on disk: keeping it only needs to be acknowledged.
-        .KeepHunk { .. } => flash(mut s, "Gardé ✓")
+        .KeepHunk { .. } => flash(mut s, "Kept ✓")
         .RevertHunk { file, hunk } => if s.thread(s.current) is .Some(i) {
             s.diff_error = ""
             out.push(.Revert { cwd: s.threads[i].cwd.clone(), file: file.clone(), hunk, seen: s.diff.clone(), confirmed: false })
@@ -1007,7 +1080,7 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
             close_popup(mut s, mut out)
         }
         .Copy(text) => {
-            flash(mut s, "Copié ✓")
+            flash(mut s, "Copied ✓")
             out.push(.Copy(text.clone()))
         }
         .OpenLink(url) => if app.web_url(url) { out.push(.OpenUrl(url.clone())) }
@@ -1028,18 +1101,18 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
                 out.push(.SaveKey { provider, key })
                 if app.valid_base_url(s.settings.gateway_url) { out.push(.SaveSettings) }
                 out.push(.Models)
-                restart_http(mut s, mut out)
+                restart(mut s, false, mut out)
             }
         }
         .RemoveKey(provider) => {
             if provider == .OpenCodeGo { s.go_key.clear() } else { s.gateway_key.clear() }
             out.push(.SaveKey { provider, key: "" })
             out.push(.Models)
-            restart_http(mut s, mut out)
+            restart(mut s, false, mut out)
         }
         .SetBaseUrl(url) => if url != s.settings.gateway_url {
             s.settings.gateway_url = url.clone()
-            restart_http(mut s, mut out)
+            restart(mut s, false, mut out)
         }
         .SignInClaude => out.push(.SignIn)
         .SetTheme(mode) => {
@@ -1068,6 +1141,8 @@ pub fn handle(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
                 out.push(.SaveThread(thread.clone()))
             }
         }
+        // Nothing an untrusted project declares stays on screen.
+        if !s.trusted(app.here(s)) { app.forget_project(mut s) }
     }
     for a in move app.update(mut s, move msg) { out.push(move a) }
     out
@@ -1078,36 +1153,58 @@ pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
     let out: Vec<app.Action> = []
     match move msg {
         .B(m) => return app.apply(mut s, m.clone())
+        .Ext(e) => return app.extension(mut s, move e)
+        .Complete => return app.extension(mut s, .Pick(s.slash_ix))
         .Escape => {
             if s.popup is .Some(_) { close_popup(mut s, mut out) }
+            else if !app.slash(s).is_empty() { s.slash_off = s.composer.text.clone() }
             else if !s.folds.is_empty() { s.folds = [] }
             else if s.slot(s.current) is .Some(slot) && s.engines[slot].running { out.push(.Tell { slot, cmd: .Interrupt }) }
         }
         .Arrow(down) => {
-            let n = app.commands(s).len()
-            if s.popup is .Some(.Palette) && n > 0 {
-                s.palette_ix = if down { (s.palette_ix + 1) % n } else { (s.palette_ix + n - 1) % n }
+            if s.popup is .Some(.Palette) {
+                let n = app.commands(s).len()
+                if n > 0 { s.palette_ix = if down { (s.palette_ix + 1) % n } else { (s.palette_ix + n - 1) % n } }
+            } else {
+                let n = app.slash(s).len()
+                if n > 0 { s.slash_ix = if down { (s.slash_ix + 1) % n } else { (s.slash_ix + n - 1) % n } }
             }
         }
         .Input { field, op } => {
             if op is .Submit {
+                // With the `/` menu open, Enter completes.
+                if field == .Composer && !app.slash(s).is_empty() { return app.extension(mut s, .Pick(s.slash_ix)) }
+                if field == .Vars { s.form.vars.insert("\n") }
+                if field == .Config {
+                    s.form.config.insert("\n")
+                    s.form.review = []
+                }
                 return match field {
                     .Composer => app.apply(mut s, .Send)
                     .GoKey => app.apply(mut s, .SaveKey(.OpenCodeGo))
                     .GatewayKey => app.apply(mut s, .SaveKey(.OpenGateway))
-                    // Dialog buttons only report focus.
-                    .Cancel | .Confirm => []
+                    // Dialog buttons only report focus; the two others took their new line above.
+                    .Cancel | .Confirm | .Vars | .Config => []
                 }
             }
             if op is .Focus(on) {
                 if on { s.focus = .Some(field) } else if s.focus == .Some(field) { s.focus = .None }
             }
+            let typed = s.composer.text.clone()
             match field {
                 .Composer => edit(mut s.composer, field, move op, mut s.clip_out, mut s.clip_in, mut out)
                 .GoKey => edit(mut s.go_key, field, move op, mut s.clip_out, mut s.clip_in, mut out)
                 .GatewayKey => edit(mut s.gateway_key, field, move op, mut s.clip_out, mut s.clip_in, mut out)
                 .Cancel | .Confirm => {}
+                .Vars => edit(mut s.form.vars, field, move op, mut s.clip_out, mut s.clip_in, mut out)
+                // What was reviewed is no longer what the field says.
+                .Config => {
+                    let before = s.form.config.text.clone()
+                    edit(mut s.form.config, field, move op, mut s.clip_out, mut s.clip_in, mut out)
+                    if s.form.config.text != before { s.form.review = [] }
+                }
             }
+            if s.composer.text != typed { s.slash_ix = 0 }
         }
         .Tick => {}
         .ThemePoll => {}
@@ -1118,7 +1215,7 @@ pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
 
 fn edit(mut e: app.Editor, field: app.Field, move op: app.Op, mut clip_out: Option<str>, mut clip_in: Option<app.Field>, mut out: Vec<app.Action>) {
     // A saved or typed key never leaves its field through the clipboard.
-    let secret = field != .Composer
+    let secret = field == .GoKey || field == .GatewayKey
     match move op {
         .Insert(t) => e.insert(t)
         .Compose(t) => e.compose = t.clone()
@@ -1147,6 +1244,12 @@ pub fn paste(mut s: app.State, field: app.Field, text: str) {
         .Composer => s.composer.insert(text)
         .GoKey => s.go_key.insert(text.trim())
         .GatewayKey => s.gateway_key.insert(text.trim())
+        .Vars => s.form.vars.insert(text)
+        .Config => {
+            s.form.config.insert(text)
+            s.form.review = []
+        }
         .Cancel | .Confirm => {}
     }
 }
+

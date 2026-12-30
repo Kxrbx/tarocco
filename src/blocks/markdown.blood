@@ -79,7 +79,7 @@ priv fn inline_event(mut out: Vec<blocks.Run>, mut s: blocks.Style, ev: md.Inlin
         .Image { dest, .. } => {
             let url = utf8(dest)
             s.link = if web_link(url) { url } else { "" }
-            push_run(mut out, s, "Image : ", false)
+            push_run(mut out, s, "Image: ", false)
         }
         .EndImage => s.link = ""
         .Break { kind } => push_run(mut out, s, if kind is .Hard { "\n" } else { " " }, false)

@@ -1,0 +1,74 @@
+namespace net
+
+test "sse: any cut, CRLF, comments, split UTF-8" {
+    let wire = std.bytes.of_str(": ping\r\n\r\ndata: {\"a\":\"é€🙂\"}\r\n\r\nevent: x\ndata:one\ndata: two\n\ndata: [DONE]\n\n")
+    for size in 1..12u64 {
+        let p = sse_new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + size, wire.len())
+            try { sse_feed(mut p, wire.view_of()[at..end], mut got)? } catch { _ => assert false }
+            at = end
+        }
+        assert std.text.join(got, "|") == "{\"a\":\"é€🙂\"}|one\ntwo|[DONE]"
+    }
+}
+
+test "url: https, or plain http on this machine only" {
+    assert parse_url("https://apis.opengateway.ai/v1/models").is_some()
+    assert parse_url("http://127.0.0.1:8080/v1").is_some()
+    assert parse_url("http://localhost/v1").is_some()
+    assert parse_url("http://[::1]:1234/v1").is_some()
+    assert parse_url("http://example.com/v1").is_none()
+    assert parse_url("http://127.0.0.1.example.com/v1").is_none()
+    assert parse_url("http://localhost@example.com/v1").is_none()
+    assert parse_url("https://user:pw@example.com/v1").is_none()
+    assert parse_url("https://example.com/v1\r\nX: y").is_none()
+    assert parse_url("ftp://example.com").is_none()
+    assert parse_url("https://example.com:99999/").is_none()
+}
+
+test "headers: a name cannot inject either" {
+    assert header_block([("X: y\r\nA", "v")]).is_none() && header_block([("", "v")]).is_none() && header_block([("a b", "v")]).is_none()
+    assert (header_block([("A", "v")]) ?? "") == "A: v\r\n"
+}
+
+fn answer_once(listener: std.os.Fd, reply: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(conn, mut got)? > 0 {
+        if std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") { break }
+    }
+    std.sys.Net.send(conn, std.bytes.of_str(reply))?
+}
+
+fn ask_header(port: u16) -> str needs { net.Http } {
+    let .Some(url) = parse_url("http://127.0.0.1:$port/") else { return "no url" }
+    let h: u64 = 0
+    try { h = http_open(url, "GET", "", "")? } catch { _ => return "no handle" }
+    defer net.Http.close(h)
+    let step: i32 = 0
+    for i in 0..100u64 {
+        step = net.Http.next(h, 100)
+        if step != 0 { break }
+    }
+    if step != 1 { return "no headers" }
+    "${header_of(h, "Mcp-Session-Id")}|${header_of(h, "Absent")}"
+}
+
+test "http: a response header by name" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let got = ""
+        scope {
+            let server = fork { try { answer_once(listener, "HTTP/1.1 200 OK\r\nMcp-Session-Id: abc-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")? } catch { _ => {} } }
+            got = ask_header(port)
+            std.tasks.Task.cancel(move server)
+        }
+        assert got == "abc-1|"
+    }
+}

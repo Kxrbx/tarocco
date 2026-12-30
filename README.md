@@ -15,8 +15,6 @@ A native Windows desktop app for coding agents, written in [Blood](https://blood
 - Light and dark themes, command palette, keyboard shortcuts
 - No web view: a single native executable
 
-The interface is in French for now.
-
 ## Services
 
 | Service | How you connect |

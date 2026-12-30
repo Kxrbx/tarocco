@@ -20,7 +20,7 @@ struct Reply {
     cost: f64
     used: bool
     done: bool
-    /// "" or a French error text.
+    /// "" or an English error text.
     error: str
 }
 
@@ -163,7 +163,7 @@ fn reply_apply(mut r: llm.Reply, data: str, mut out: Vec<contract.Event>) fails 
     let root = std.json.Cursor.new(bytes.view_of())
     if root.opt_field("error")? is .Some(e) {
         r.error = if e.kind()? is .Str { e.as_str()? } else { text_of(e, "message")? }
-        if r.error.is_empty() { r.error = "erreur sans détail" }
+        if r.error.is_empty() { r.error = "error without details" }
         return
     }
     if root.opt_field("usage")? is .Some(u) {
@@ -326,24 +326,24 @@ fn mentions_length(detail: str) -> bool {
 }
 
 fn status_error(status: u64, detail: str) -> str {
-    let why = if detail.is_empty() { "" } else { " (détail : $detail)" }
+    let why = if detail.is_empty() { "" } else { " (detail: $detail)" }
     let gone = detail.contains("model_not_found") || detail.contains("model not found") || detail.contains("does not exist")
-    if status == 401 { return "Clé API refusée. Vérifiez la clé dans les réglages." }
-    if status == 402 { return "Crédit épuisé chez le fournisseur. Rechargez le compte ou choisissez un autre modèle." }
-    if status == 403 { return "Accès refusé : votre clé ne couvre pas ce modèle. Choisissez un autre modèle.$why" }
+    if status == 401 { return "API key rejected. Check the key in settings." }
+    if status == 402 { return "Out of credit with the provider. Top up the account or choose another model." }
+    if status == 403 { return "Access denied: your key does not cover this model. Choose another model.$why" }
     if status == 413 || ((status == 400 || status == 422) && mentions_length(detail)) {
-        return "Message trop long pour ce modèle. Raccourcissez-le, ouvrez un nouveau fil ou choisissez un modèle à plus grand contexte."
+        return "Message too long for this model. Shorten it, open a new thread, or choose a model with a larger context window."
     }
-    if status == 404 || gone { return "Modèle indisponible. Choisissez un autre modèle.$why" }
-    if status == 429 { return "Limite d'utilisation atteinte. Réessayez plus tard ou changez de modèle.$why" }
-    if status >= 500 { return "Le service est momentanément indisponible (erreur $status). Réessayez dans un moment." }
-    if status >= 300 && status < 400 { return "Redirection refusée : vérifiez l'adresse du service dans les réglages." }
-    "Requête refusée par le service (erreur $status). Essayez un autre modèle ou un nouveau fil.$why"
+    if status == 404 || gone { return "Model unavailable. Choose another model.$why" }
+    if status == 429 { return "Rate limit reached. Try again later or switch models.$why" }
+    if status >= 500 { return "The service is temporarily unavailable (error $status). Try again shortly." }
+    if status >= 300 && status < 400 { return "Redirect refused: check the service address in settings." }
+    "Request refused by the service (error $status). Try another model or a new thread.$why"
 }
 
 fn net_error(code: u64) -> str {
-    if code == 12175 { return "Certificat de sécurité refusé. Vérifiez l'adresse du service, l'heure du PC et votre proxy ou antivirus." }
-    if code == 12002 { return "Le service ne répond pas (délai dépassé). Réessayez dans un moment." }
-    if code == 12030 { return "La connexion au service a été coupée. Réessayez." }
-    "Pas de réseau ou service injoignable. Vérifiez votre connexion et l'adresse du service (code $code)."
+    if code == 12175 { return "Security certificate rejected. Check the service address, the PC clock, and your proxy or antivirus." }
+    if code == 12002 { return "The service is not responding (timed out). Try again shortly." }
+    if code == 12030 { return "The connection to the service was closed. Try again." }
+    "No network or service unreachable. Check your connection and the service address (code $code)."
 }

@@ -166,6 +166,14 @@ uint32_t bh_retry_after(uint64_t h) {
     return n > 1000000 ? 1000000 : (uint32_t)n;
 }
 
+uint64_t bh_header(uint64_t h, const wchar_t *name, uint16_t *out, size_t cap) {
+    bh *b = (bh *)(uintptr_t)h;
+    DWORD len = (DWORD)(cap * sizeof(wchar_t));
+    if (!WinHttpQueryHeaders(b->req, WINHTTP_QUERY_CUSTOM, name, out, &len, WINHTTP_NO_HEADER_INDEX))
+        return 0;
+    return len / sizeof(wchar_t);
+}
+
 // Numbers no two engines of this process share: the ids of permission cards.
 uint64_t bh_serial(void) {
     static volatile LONG64 last;

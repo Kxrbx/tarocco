@@ -1,0 +1,240 @@
+// Draws MCP servers and skills: their two pages of Settings, the approval card and the `/` menu.
+namespace app
+
+/// A small focusable text button; `solid` is the ink one.
+fn chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, move msg: app.Msg) {
+    let f = font(12.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(label, f) + 20.0
+    let st = v.style(ui.Style {
+        bg: .Some(if solid { t.primary } else { t.field }), hover_bg: .Some(if solid { t.primary } else { t.hover })
+        color: .Some(if solid { t.primary_fg } else { t.fg }), radius: 8.0, font: f, pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+/// Untrusted text on wrapped lines, hidden characters shown, at most `max` lines.
+fn para(mut v: ui.View<app.Msg>, key: str, text: str, width: f32, color: ui.Color, size: f32, face: u8, max: u64) {
+    let shown = blocks.visible(text)
+    let f = font(size, face)
+    let lines = app.wrap(shown, width, { piece => v.measure_text(piece, f) })
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..std.num.min<u64>(lines.len(), max) {
+            let line = shown[lines[i].start..lines[i].end].trim()
+            if i + 1 == max && lines.len() > max { line = "$line…" }
+            say(mut v, "l$i", line, color, size, face)
+        }
+    }
+}
+
+fn code_box(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
+    let st = filled(mut v, t.muted, 8.0)
+    v.col(key, ui.Box { pad: ui.Insets.all(10.0), style: st }) { mut v =>
+        // Never cut: the user approves what is written here.
+        para(mut v, "t", text, width - 20.0, t.fg, 12.0, ui.FACE_MONO, 200)
+    }
+}
+
+/// Everything a project's server would run or contact, before anything of it does.
+fn server_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, i: u64, width: f32) {
+    let server = s.declared[i].server.clone()
+    let print = s.declared[i].print.clone()
+    let inner = width - 28.0
+    let st = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.warn_border), border_w: 1.0, radius: 12.0 })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
+        say(mut v, "h", "This project offers an MCP server", t.fg, 14.0, ui.FACE_SEMIBOLD)
+        para(mut v, "name", server.name, inner, t.fg, 14.0, ui.FACE_REGULAR, 3)
+        let local = server.link is .Stdio { .. }
+        say(mut v, "tl", if local { "Command" } else { "Address" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+        code_box(t, mut v, "target", app.target_of(server), inner)
+        let pairs = app.pairs_of(server)
+        if !pairs.is_empty() {
+            let text = ""
+            for p in pairs {
+                if !text.is_empty() { text.push("\n") }
+                text.push("${p.name}=${app.shown_value(p.name, p.value)}")
+            }
+            say(mut v, "pl", if local { "Variables" } else { "Headers" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+            code_box(t, mut v, "pairs", text, inner)
+        }
+        let reads = servers.variables(server)
+        if !reads.is_empty() {
+            para(mut v, "reads", "Reads from your environment: ${std.text.join(reads, ", ")}", inner, t.fg, 13.0, ui.FACE_REGULAR, 20)
+        }
+        para(mut v, "folder", "Folder: ${app.here(s)}", inner, t.muted_fg, 12.0, ui.FACE_REGULAR, 6)
+        let warning = if local { "Approving runs this program on this PC, with your rights." } else { "Approving contacts this address and sends it the above." }
+        para(mut v, "warn", warning, inner, t.warn_fg, 13.0, ui.FACE_REGULAR, 3)
+        v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            chip(t, mut v, "no", "Refuse", false, .Ext(.Refuse(print.clone())))
+            chip(t, mut v, "yes", "Approve", true, .Ext(.Approve(print.clone())))
+        }
+    }
+}
+
+fn server_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, server: contract.Server, width: f32, print: str) {
+    let inner = width - 24.0
+    let project = !print.is_empty()
+    let (state, kind) = app.status_of(s, server.name)
+    let st = v.style(ui.Style { border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col(key, ui.Box { gap: 6.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let color = match kind {
+                .Ready => t.add
+                .Starting => t.blue
+                .Failed => t.destructive
+                .Stopped => t.muted_fg
+            }
+            say(mut v, "dot", "●", color, 9.0, ui.FACE_REGULAR)
+            let name = fit(mut v, blocks.visible(server.name), inner - 210.0, font(14.0, ui.FACE_SEMIBOLD))
+            say(mut v, "n", name, t.fg, 14.0, ui.FACE_SEMIBOLD)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if project { chip(t, mut v, "revoke", "Revoke approval", false, .Ext(.Revoke(print.clone()))) }
+            else {
+                chip(t, mut v, "on", if server.enabled { "Enabled" } else { "Disabled" }, server.enabled, .Ext(.Toggle(server.name.clone())))
+                chip(t, mut v, "rm", "Remove", false, .Ext(.Remove(server.name.clone())))
+            }
+        }
+        para(mut v, "target", app.target_of(server), inner, t.muted_fg, 12.0, ui.FACE_MONO, 2)
+        // Saved values are never shown again.
+        let pairs = app.pairs_of(server)
+        if !pairs.is_empty() {
+            let names = ""
+            for p in pairs {
+                if !names.is_empty() { names.push("  ") }
+                names.push("${p.name}=••••")
+            }
+            para(mut v, "pairs", names, inner, t.muted_fg, 12.0, ui.FACE_MONO, 3)
+        }
+        para(mut v, "state", state, inner, if kind == .Failed { t.destructive } else { t.muted_fg }, 12.0, ui.FACE_REGULAR, 4)
+    }
+}
+
+fn label(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str) {
+    say(mut v, key, text, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+}
+
+fn box_area(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, hint: str, width: f32, rows: u64) {
+    let focused = s.focus == .Some(field)
+    let st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
+    v.col("$key-box", ui.Box { style: st }) { mut v =>
+        text_area(t, mut v, key, e, field, focused, hint, width, rows, 13.0, false)
+    }
+}
+
+fn server_form(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    let st = v.style(ui.Style { border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        let inner = width - 24.0
+        let adding = s.form.kind == .Add
+        say(mut v, "h", if adding { "Add a server" } else { "Paste a configuration" }, t.fg, 14.0, ui.FACE_SEMIBOLD)
+        if adding {
+            label(t, mut v, "nl", "Name")
+            search_box(t, mut v, "name", "Server name", s.form.name, { move x => .Ext(.Name(x)) })
+            label(t, mut v, "tl", "Command or https address")
+            search_box(t, mut v, "target", "npx -y my-server, or https://…", s.form.target, { move x => .Ext(.Target(x)) })
+            label(t, mut v, "vl", "Variables or headers, one NAME=value per line (optional)")
+            box_area(s, t, mut v, "vars", s.form.vars, .Vars, "NAME=value", inner, 5)
+        } else {
+            label(t, mut v, "cl", "The \"mcpServers\" JSON as a server documents it")
+            box_area(s, t, mut v, "config", s.form.config, .Config, "{\"mcpServers\": { … }}", inner, 8)
+            for i in 0..s.form.review.len() {
+                let server = s.form.review[i].clone()
+                let text = "${server.name} : ${app.target_of(server)}"
+                for p in app.pairs_of(server) { text.push("\n${p.name}=${app.mask(p.value)}") }
+                code_box(t, mut v, "r$i", text, inner)
+            }
+        }
+        if !s.form.error.is_empty() { para(mut v, "error", s.form.error, inner, t.destructive, 12.0, ui.FACE_REGULAR, 4) }
+        v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            chip(t, mut v, "cancel", "Cancel", false, .Ext(.Open(.Closed)))
+            if !adding { chip(t, mut v, "review", "Review", s.form.review.is_empty(), .Ext(.Review)) }
+            if adding || !s.form.review.is_empty() { chip(t, mut v, "save", "Save", true, .Ext(.Save)) }
+        }
+    }
+}
+
+fn servers_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    if s.form.kind != .Closed { server_form(s, t, mut v, width) }
+    else {
+        v.row("new", ui.Box { gap: 8.0 }) { mut v =>
+            chip(t, mut v, "add", "Add a server", true, .Ext(.Open(.Add)))
+            chip(t, mut v, "paste", "Paste a configuration", false, .Ext(.Open(.Paste)))
+        }
+    }
+    if s.form.kind == .Closed && !s.form.error.is_empty() { para(mut v, "problem", s.form.error, width, t.destructive, 12.0, ui.FACE_REGULAR, 4) }
+    if s.servers.is_empty() { para(mut v, "none", "No servers yet.", width, t.muted_fg, 13.0, ui.FACE_REGULAR, 2) }
+    for i in 0..s.servers.len() { server_row(s, t, mut v, "u$i", s.servers[i], width, "") }
+    if !s.declared.is_empty() {
+        label(t, mut v, "pl", "From this project (.mcp.json)")
+        for i in 0..s.declared.len() {
+            let print = s.declared[i].print.clone()
+            if app.approved(s, print) { server_row(s, t, mut v, "p$i", s.declared[i].server, width, print) }
+            else if !app.refused(s, print) { server_card(s, t, mut v, "p$i", i, width) }
+            else {
+                v.row("p$i", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let name = fit(mut v, blocks.visible(s.declared[i].server.name), width - 200.0, font(14.0, ui.FACE_REGULAR))
+                    say(mut v, "n", "$name · refused", t.muted_fg, 14.0, ui.FACE_REGULAR)
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    chip(t, mut v, "see", "Examine", false, .Ext(.Examine(print.clone())))
+                }
+            }
+        }
+    }
+    para(mut v, "oauth", "Servers that require a connection (OAuth) are not supported yet.", width, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
+    para(mut v, "when", "A change applies to each thread's next message.", width, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
+}
+
+fn skills_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    if s.skills.is_empty() {
+        para(mut v, "none", "No skills yet.", width, t.fg, 14.0, ui.FACE_REGULAR, 2)
+        para(mut v, "how", "A skill is a folder containing a SKILL.md file. Place it in .claude\\skills or .agents\\skills in your user folder, or in the project's (once the project is trusted).", width, t.muted_fg, 13.0, ui.FACE_REGULAR, 6)
+        return
+    }
+    for (scope, title) in [(contract.Scope.User, "You"), (contract.Scope.Project, "This project")] {
+        let any = false
+        for k in s.skills { if k.scope == scope { any = true } }
+        if !any { continue }
+        label(t, mut v, "h-$title", title)
+        for i in 0..s.skills.len() {
+            if s.skills[i].scope != scope { continue }
+            let name = s.skills[i].name.clone()
+            let on = app.skill_on(s, name)
+            v.row("k$i", ui.Box { align: .Start, gap: 8.0 }) { mut v =>
+                v.col("text", ui.Box { w: .Fixed { pt: width - 100.0 }, gap: 2.0 }) { mut v =>
+                    para(mut v, "n", name, width - 100.0, t.fg, 14.0, ui.FACE_SEMIBOLD, 1)
+                    para(mut v, "d", s.skills[i].description, width - 100.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 2)
+                    if !s.skills[i].in_claude { say(mut v, "c", "Not with Claude", t.muted_fg, 11.0, ui.FACE_REGULAR) }
+                }
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                chip(t, mut v, "on", if on { "Enabled" } else { "Disabled" }, on, .Ext(.Skill(name.clone())))
+            }
+        }
+    }
+    para(mut v, "when", "A change applies to each thread's next message.", width, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
+}
+
+/// The skills matching what is typed after `/`, above the composer. It never takes the keyboard.
+fn slash_menu(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+    let hits = app.slash(s)
+    if hits.is_empty() || s.popup is .Some(_) { return }
+    let at = std.num.min<u64>(s.slash_ix, hits.len() - 1)
+    let first = if at >= 6 { at - 5 } else { 0 }
+    let st = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 12.0 })
+    v.col("slash", ui.Box { pad: ui.Insets.all(6.0), style: st }) { mut v =>
+        for k in first..std.num.min<u64>(first + 6, hits.len()) {
+            let i = hits[k]
+            let on = k == at
+            let row = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None } })
+            v.row_ix(k, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: row }) { mut v =>
+                v.on_click(.Ext(.Pick(k)))
+                let name = fit(mut v, "/${blocks.visible(s.skills[i].name)}", 200.0, font(13.0, ui.FACE_MONO))
+                let used = v.measure_text(name, font(13.0, ui.FACE_MONO))
+                say(mut v, "n", name, t.fg, 13.0, ui.FACE_MONO)
+                let about = fit(mut v, blocks.visible(s.skills[i].description).replace("\n", " "), width - used - 48.0, font(12.0, ui.FACE_REGULAR))
+                say(mut v, "d", about, t.muted_fg, 12.0, ui.FACE_REGULAR)
+            }
+        }
+        v.col("help", ui.Box { pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+            say(mut v, "t", "↑ ↓ to choose · Enter or Tab to complete · Esc to close", t.muted_fg, 11.0, ui.FACE_REGULAR)
+        }
+    }
+}

@@ -14,6 +14,7 @@ pub enum Req {
     SignIn
     Diff(str)
     Revert { cwd: str, file: str, hunk: u64, seen: str, confirmed: bool }
+    Extras { cwd: str, trusted: bool }
 }
 
 pub enum Rep {
@@ -21,13 +22,14 @@ pub enum Rep {
     Claude(bool)
     /// `problem` says why the diff of a repository is empty, "" when nothing is wrong.
     Diff { cwd: str, diff: str, problem: str }
+    Extras { cwd: str, skills: Vec<contract.Skill>, declared: Vec<app.Declared> }
     Nothing
     Refused { cwd: str, diff: str, error: str }
     /// The revert would delete a file: the user is asked first.
     Confirm { cwd: str, file: str, hunk: u64, seen: str }
 }
 
-fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, demo: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, llm.Http } {
+fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, demo: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, net.Http } {
     while true {
         let next = try jobs.recv()
         let .Ok(job) = move next else { break }
@@ -38,7 +40,7 @@ fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<co
     }
 }
 
-fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, std.sys.Process, llm.Http, tools.Dpapi } {
+fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, std.sys.Process, net.Http, tools.Dpapi } {
     match req {
         .Models(url) => {
             if demo { return .Models { list: app.demo_models(), has_go: true, has_gateway: false } }
@@ -50,6 +52,10 @@ fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, s
             .Models { list: move list, has_go: !go.is_empty(), has_gateway: !gateway.is_empty() }
         }
         .ClaudeStatus => .Claude(demo || claude.signed_in())
+        .Extras { cwd, trusted } => {
+            let (found, declared) = app.read_extras(cwd, trusted)
+            .Extras { cwd: cwd.clone(), skills: move found, declared: move declared }
+        }
         .SignIn => {
             if !demo { claude.sign_in() }
             .Nothing
@@ -65,7 +71,7 @@ fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, s
             // `revert_hunk` goes by position: it must still be the diff that was on screen.
             let now = tools.git_diff(cwd)
             if now != seen {
-                return .Refused { cwd: cwd.clone(), diff: now, error: "Le diff a changé depuis son affichage. Rien n'a été annulé : relisez-le, puis recommencez." }
+                return .Refused { cwd: cwd.clone(), diff: now, error: "The diff has changed since it was shown. Nothing was reverted: review it again, then try again." }
             }
             let error = tools.revert_hunk(cwd, file, hunk)
             if error.is_empty() { .Diff { cwd: cwd.clone(), diff: tools.git_diff(cwd), problem: "" } }
@@ -92,6 +98,7 @@ fn on_rep(mut s: app.State, move rep: app.Rep, mut out: Vec<app.Action>) {
             s.diff = diff.clone()
             s.diff_problem = problem.clone()
         }
+        .Extras { cwd, skills, declared } => app.set_extras(mut s, cwd, skills.clone(), declared.clone())
         .Nothing => {}
         .Refused { cwd, diff, error } => if s.thread(s.current) is .Some(i) && s.threads[i].cwd == cwd {
             s.diff = diff.clone()
@@ -107,7 +114,7 @@ fn on_rep(mut s: app.State, move rep: app.Rep, mut out: Vec<app.Action>) {
 }
 
 fn save_settings(mut s: app.State) needs { std.sys.Fs, std.sys.Env } {
-    if !s.demo && !tools.save_settings(s.settings) { complain(mut s, "Les réglages n'ont pas pu être enregistrés.") }
+    if !s.demo && !tools.save_settings(s.settings) { complain(mut s, "Settings could not be saved.") }
 }
 
 fn add_project(mut s: app.State, path: str) -> Vec<app.Action> needs { std.sys.Fs, std.sys.Env } {
@@ -125,13 +132,29 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
         match move action {
             .Start { slot, job } => {
                 let key = if s.demo || job.provider == .Claude { "" } else { tools.load_key(job.provider) }
-                let _ = jobs[slot].send(contract.Job { key, ..job })
+                // Read again at each start: only the definitions approved as they are now.
+                let full = if s.demo { job.clone() } else {
+                    let (found, declared) = app.read_extras(job.cwd, s.trusted(job.cwd))
+                    app.equipped(s, job.clone(), found, declared)
+                }
+                let _ = jobs[slot].send(contract.Job { key, ..full })
             }
             .Tell { slot, cmd } => { let _ = cmds_out[slot].send(cmd.clone()) }
             .SaveThread(id) => if !s.demo && s.thread(id) is .Some(i) {
-                if !tools.save_thread(s.threads[i]) { complain(mut s, "Ce fil n'a pas pu être enregistré. Vérifiez l'espace disque.") }
+                if !tools.save_thread(s.threads[i]) { complain(mut s, "This thread could not be saved. Check available disk space.") }
             }
             .SaveSettings => save_settings(mut s)
+            .SaveServers => if !s.demo && !tools.save_servers(servers.render(s.servers)) {
+                s.form.error = "The server list could not be saved."
+                complain(mut s, s.form.error.clone())
+            }
+            .Extras(cwd) => if s.demo {
+                let (found, declared) = app.demo_extras(cwd)
+                app.set_extras(mut s, cwd, move found, move declared)
+            } else {
+                let _ = reqs.send(.Extras { cwd: cwd.clone(), trusted: s.trusted(cwd) })
+                s.pending += 1
+            }
             .Models => {
                 let _ = reqs.send(.Models(s.settings.gateway_url.clone()))
                 s.pending += 1
@@ -177,6 +200,7 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
                 .GoKey => app.panel_id().child("body").child("sections").child("gokey-box").child("gokey")
                 .DialogCancel => app.panel_id().child("actions").child("cancel")
                 .Rename(id) => app.rename_id(id)
+                .Page => app.panel_id().child("pages").child(app.page_key(s.page))
             })
         }
     }
@@ -245,10 +269,17 @@ fn after_turn(mut s: app.State, mut sh: ui.Window, mut scene: ui.Scene<app.Msg>)
     redraw
 }
 
-fn start_state(demo: bool, theme: str) -> app.State needs { app.Native, std.sys.Fs, std.sys.Env } {
+fn start_state(demo: bool, theme: str) -> app.State needs { app.Native, std.sys.Fs, std.sys.Env, tools.Dpapi } {
     let s = if demo { app.demo_state() } else {
         let fresh = app.State.new(tools.load_settings())
         fresh.threads = tools.load_threads()
+        let saved = tools.load_servers()
+        match servers.parse(saved, .User) {
+            .Some(list) => for server in list { fresh.servers.push(server.clone()) }
+            .None => if !saved.is_empty() {
+                fresh.form.error = "Your saved servers are unreadable: adding one will replace them."
+            }
+        }
         fresh
     }
     if !theme.is_empty() { s.settings.theme = theme.clone() }
@@ -258,7 +289,7 @@ fn start_state(demo: bool, theme: str) -> app.State needs { app.Native, std.sys.
     s
 }
 
-fn launch(demo: bool, theme: str) -> u8 needs { app.Native, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, llm.Http, tools.Dpapi } {
+fn launch(demo: bool, theme: str) -> u8 needs { app.Native, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, net.Http, tools.Dpapi } {
     // Three lists rather than one struct per slot: a forked task may only borrow shareable
     // values, which a `linear struct` of channels is not.
     let jobs: Vec<std.sync.Channel<contract.Job>> = Vec.new_linear()
@@ -323,7 +354,7 @@ fn window(mut s: app.State, jobs: [std.sync.Channel<contract.Job>], commands: [s
                 }
                 .Boot => {
                     st.booted = true
-                    let first: Vec<app.Action> = [.Models, .ClaudeStatus, .Focus(.Composer)]
+                    let first: Vec<app.Action> = [.Models, .ClaudeStatus, .Focus(.Composer), .Extras(app.here(st))]
                     if st.thread(st.current) is .Some(i) { first.push(.Diff(st.threads[i].cwd.clone())) }
                     first
                 }
@@ -355,7 +386,7 @@ fn window(mut s: app.State, jobs: [std.sync.Channel<contract.Job>], commands: [s
 
 /// `app.exe --demo [light|dark]` fills the window with sample data: no account, nothing written.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, app.Native, llm.Http, tools.Dpapi } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, app.Native, net.Http, tools.Dpapi } {
         let args = std.os.args()
         let demo = !args.is_empty() && args[0] == "--demo"
         // A snapshot of the environment: the live one cannot be read from a forked worker.

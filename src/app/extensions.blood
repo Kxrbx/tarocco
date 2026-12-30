@@ -1,0 +1,437 @@
+// MCP servers and skills: what the window knows about them and every rule that changes it.
+namespace app
+
+/// What one engine last said of one of its servers.
+pub struct ServerStatus { thread: str, name: str, state: contract.ServerState, tools: u64, error: str }
+
+/// A server the open project declares, with the fingerprint its approval is stored under.
+pub struct Declared { server: contract.Server, print: str }
+
+@derive(Copy, Eq, Show)
+pub enum Form { Closed, Add, Paste }
+
+/// "Add a server" and "Paste a configuration".
+pub struct ServerForm {
+    kind: app.Form = .Closed
+    name: str = ""
+    /// A command line, or an https address.
+    target: str = ""
+    vars: app.Editor = app.Editor {}
+    config: app.Editor = app.Editor {}
+    /// What a pasted configuration declares, shown before it is saved.
+    review: Vec<contract.Server> = []
+    error: str = ""
+}
+
+pub enum Ext {
+    Toggle(str)
+    /// Asks first; `ConfirmRemove` does it.
+    Remove(str)
+    ConfirmRemove
+    Open(app.Form)
+    Name(str)
+    Target(str)
+    Review
+    Save
+    /// The four below name a project server by its fingerprint, never by its name.
+    Approve(str)
+    Refuse(str)
+    Revoke(str)
+    Examine(str)
+    Skill(str)
+    Pick(u64)
+}
+
+// ---- Text ---------------------------------------------------------------------------------
+
+/// A command line cut into words; double quotes group. `.None` when a quote is left open.
+pub fn split_command(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = ""
+    let quoted = false
+    let any = false
+    for c in line.trim().chars() {
+        if c == '"' {
+            quoted = !quoted
+            any = true
+        } else if (c == ' ' || c == '\t') && !quoted {
+            if any { out.push(word.clone()) }
+            word = ""
+            any = false
+        } else {
+            std.text.push_char(mut word, c)
+            any = true
+        }
+    }
+    if quoted { return .None }
+    if any { out.push(word.clone()) }
+    .Some(move out)
+}
+
+/// One `NAME=value` per line. On a bad line, `error` says which; the line itself is never quoted.
+pub fn read_pairs(text: str, mut error: str) -> Option<Vec<contract.Pair>> {
+    let out: Vec<contract.Pair> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        let line = line.trim()
+        if line.is_empty() { continue }
+        let at = std.text.find(line, "=") ?? 0
+        let name = line[0..at].trim()
+        if name.is_empty() || name.contains(" ") {
+            error = "Line $n: write NAME=value."
+            return .None
+        }
+        out.push(contract.Pair { name: name.clone(), value: line[at + 1..line.len].trim() })
+    }
+    .Some(move out)
+}
+
+fn secret_name(name: str) -> bool {
+    let low = app.fold_text(name)
+    for word in ["key", "token", "secret", "passw", "auth", "cookie", "credential"] {
+        if low.contains(word) { return true }
+    }
+    false
+}
+
+/// `value` with every literal part hidden; `${NAME}` references stay, they are not secrets.
+pub fn mask(value: str) -> str {
+    let out = ""
+    let rest = value.clone()
+    while !rest.is_empty() {
+        let at = std.text.find(rest, "$${") ?? rest.len
+        if !rest[0..at].trim().is_empty() { out.push("•••• ") }
+        if at == rest.len { break }
+        let tail = rest[at..rest.len].clone()
+        let end = std.text.find(tail, "}") ?? return "$out••••"
+        // A default after `:-` is literal text too.
+        let inner = tail[2..end].clone()
+        let name = inner[0..std.text.find(inner, ":-") ?? inner.len].clone()
+        out.push("$${$name} ")
+        rest = tail[end + 1..tail.len].clone()
+    }
+    out.trim()
+}
+
+/// A value of a project's definition as its card shows it: what would run stays readable.
+pub fn shown_value(name: str, value: str) -> str {
+    if secret_name(name) { app.mask(value) } else { value.clone() }
+}
+
+/// The command line or the address of a server.
+pub fn target_of(server: contract.Server) -> str {
+    match server.link {
+        .Stdio { command, args, env: _ } => {
+            let out = quoted(command)
+            for a in args {
+                out.push(" ")
+                out.push(quoted(a))
+            }
+            out
+        }
+        .Http { url, headers: _ } => url.clone()
+    }
+}
+
+fn quoted(word: str) -> str {
+    if word.is_empty() || word.contains(" ") { "\"$word\"" } else { word.clone() }
+}
+
+/// The variables or headers of a server.
+pub fn pairs_of(server: contract.Server) -> Vec<contract.Pair> {
+    let out: Vec<contract.Pair> = []
+    match server.link {
+        .Stdio { command: _, args: _, env } => for p in env { out.push(p.clone()) }
+        .Http { url: _, headers } => for p in headers { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The key of a page's button in Settings, where the keyboard starts.
+pub fn page_key(page: blocks.Page) -> str {
+    match page {
+        .General => "general"
+        .Servers => "servers"
+        .Skills => "skills"
+    }
+}
+
+pub fn plural(n: u64, word: str) -> str { if n != 1 { "$n ${word}s" } else { "$n $word" } }
+
+/// What the list says of the server `name`, preferring the open thread's engine.
+pub fn status_of(s: app.State, name: str) -> (str, contract.ServerState) {
+    let found: Option<u64> = .None
+    for i in 0..s.status.len() {
+        if s.status[i].name != name { continue }
+        if s.status[i].thread == s.current || found is .None { found = .Some(i) }
+    }
+    let .Some(i) = found else { return ("stopped", .Stopped) }
+    let text = match s.status[i].state {
+        .Starting => "starting"
+        .Ready => "connected · ${app.plural(s.status[i].tools, "tool")}"
+        .Failed => "error: ${s.status[i].error}"
+        .Stopped => "stopped"
+    }
+    (text, s.status[i].state)
+}
+
+// ---- Project servers ----------------------------------------------------------------------
+
+fn listed(list: Vec<str>, item: str) -> bool {
+    for x in list { if x == item { return true } }
+    false
+}
+
+/// Adds `item` or takes it out.
+fn flip(mut list: Vec<str>, item: str) {
+    if !listed(list, item) { list.push(item.clone()) }
+    else {
+        let all = std.mem.replace(mut list, [])
+        for x in move all { if x != item { list.push(move x) } }
+    }
+}
+
+/// The folder whose servers and skills are on screen.
+pub fn here(s: app.State) -> str {
+    if s.thread(s.current) is .Some(i) { return s.threads[i].cwd.clone() }
+    if s.settings.projects.is_empty() { "" } else { s.settings.projects[0].clone() }
+}
+
+pub fn approved(s: app.State, print: str) -> bool { listed(s.settings.approved_servers, print) }
+pub fn refused(s: app.State, print: str) -> bool { listed(s.refused, print) }
+
+/// The project servers still waiting for the user's answer.
+pub fn unanswered(s: app.State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.declared.len() {
+        if !app.approved(s, s.declared[i].print) && !app.refused(s, s.declared[i].print) { out.push(i) }
+    }
+    out
+}
+
+/// What was read in the folder `cwd`, if it is still the one on screen.
+pub fn set_extras(mut s: app.State, cwd: str, move found: Vec<contract.Skill>, move declared: Vec<app.Declared>) {
+    if cwd != app.here(s) { return }
+    s.skills = move found
+    s.declared = move declared
+}
+
+pub fn forget_project(mut s: app.State) {
+    s.declared = []
+    let all = std.mem.replace(mut s.skills, [])
+    for k in move all { if k.scope == .User { s.skills.push(move k) } }
+}
+
+/// The skills and project servers of `cwd`, read now. `trusted` must be a fresh answer: nothing
+/// of an untrusted folder is read.
+pub fn read_extras(cwd: str, trusted: bool) -> (Vec<contract.Skill>, Vec<app.Declared>) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? ""
+    let found = skills.find(cwd, home, trusted)
+    let declared: Vec<app.Declared> = []
+    if trusted && !cwd.is_empty() {
+        for server in servers.project(cwd) {
+            declared.push(app.Declared { server: server.clone(), print: servers.fingerprint(cwd, server) })
+        }
+    }
+    (move found, move declared)
+}
+
+/// What a new engine is given: the user's servers that are on, the project's that were approved
+/// as they read now, and the skills not switched off. A user server wins a name clash.
+pub fn equipped(s: app.State, move job: contract.Job, found: Vec<contract.Skill>, declared: Vec<app.Declared>) -> contract.Job {
+    let list: Vec<contract.Server> = []
+    for server in s.servers { if server.enabled { list.push(server.clone()) } }
+    for d in declared {
+        if app.approved(s, d.print) && d.server.enabled && server_at(s, d.server.name) is .None { list.push(d.server.clone()) }
+    }
+    contract.Job { servers: move list, skills: app.job_skills(s, found), ..job }
+}
+
+// ---- Skills and the `/` menu ---------------------------------------------------------------
+
+pub fn skill_on(s: app.State, name: str) -> bool { !listed(s.settings.skills_off, name) }
+
+/// The skills the engines are given: those not switched off.
+pub fn job_skills(s: app.State, found: Vec<contract.Skill>) -> Vec<contract.Skill> {
+    let out: Vec<contract.Skill> = []
+    for k in found { if app.skill_on(s, k.name) { out.push(k.clone()) } }
+    out
+}
+
+/// Whether the user may call `skill` with the service the next message goes to.
+pub fn offered(s: app.State, skill: contract.Skill) -> bool {
+    skill.by_user && app.skill_on(s, skill.name) && (skill.in_claude || s.settings.provider != .Claude)
+}
+
+/// The skills the composer offers for what is typed, as indices into `State.skills`: names that
+/// start with it first. Empty unless the text is `/` and part of a name: a path stays plain text.
+pub fn slash(s: app.State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let text = s.composer.text.clone()
+    if !text.starts_with("/") || s.slash_off == text { return out }
+    let word = app.fold_text(text[1..text.len])
+    for stop in [" ", "\n", "/", "\\", "."] { if word.contains(stop) { return out } }
+    for first in [true, false] {
+        for i in 0..s.skills.len() {
+            if !app.offered(s, s.skills[i]) { continue }
+            let name = app.fold_text(s.skills[i].name)
+            if name.starts_with(word) == first && name.contains(word) { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Puts `/name ` at the start of the composer, over what was typed of a name.
+pub fn use_skill(mut s: app.State, name: str) {
+    let text = s.composer.text.clone()
+    let end: u64 = 0
+    if text.starts_with("/") { end = std.text.find(text, " ") ?? text.len }
+    let rest = text[end..text.len].trim()
+    s.composer.select_all()
+    s.composer.insert("/$name $rest")
+}
+
+// ---- Actions ------------------------------------------------------------------------------
+
+fn server_at(s: app.State, name: str) -> Option<u64> {
+    for i in 0..s.servers.len() { if app.fold_text(s.servers[i].name) == app.fold_text(name) { return .Some(i) } }
+    .None
+}
+
+/// The server the add form describes, or `.None` with the reason in `form.error`.
+fn typed_server(mut s: app.State) -> Option<contract.Server> {
+    s.form.error = ""
+    let name = s.form.name.trim()
+    if name.is_empty() || name.len > 64 || name.contains("\n") {
+        s.form.error = "Give the server a name (64 characters at most)."
+        return .None
+    }
+    if server_at(s, name) is .Some(_) {
+        s.form.error = "A server already has this name."
+        return .None
+    }
+    let target = s.form.target.trim()
+    let problem = ""
+    let .Some(pairs) = app.read_pairs(s.form.vars.text, mut problem) else {
+        s.form.error = problem
+        return .None
+    }
+    let low = app.fold_text(target)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        if !app.valid_base_url(target) {
+            s.form.error = "Address refused: https:// is required (http only for localhost)."
+            return .None
+        }
+        return .Some(contract.Server { name: name.clone(), link: .Http { url: target.clone(), headers: move pairs }, enabled: true, scope: .User })
+    }
+    let words = app.split_command(target) ?? {
+        s.form.error = "A quote is not closed."
+        return .None
+    }
+    if words.is_empty() {
+        s.form.error = "Write a command or an https address."
+        return .None
+    }
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    .Some(contract.Server { name: name.clone(), link: .Stdio { command: words[0].clone(), args: move args, env: move pairs }, enabled: true, scope: .User })
+}
+
+/// The user's servers changed: saved, and taken by each thread at its next message.
+fn servers_changed(mut s: app.State, mut out: Vec<app.Action>) {
+    out.push(.SaveServers)
+    restart(mut s, true, mut out)
+}
+
+pub fn extension(mut s: app.State, move e: app.Ext) -> Vec<app.Action> {
+    let out: Vec<app.Action> = []
+    match move e {
+        .Toggle(name) => if server_at(s, name) is .Some(i) {
+            s.servers[i].enabled = !s.servers[i].enabled
+            servers_changed(mut s, mut out)
+        }
+        .Remove(name) => if server_at(s, name) is .Some(_) {
+            s.removing = name.clone()
+            s.popup = .Some(.ConfirmRemove)
+            s.focus = .Some(.Cancel)
+            out.push(.Focus(.DialogCancel))
+        }
+        .ConfirmRemove => if s.popup == .Some(.ConfirmRemove) {
+            if server_at(s, s.removing) is .Some(gone) {
+                let all = std.mem.replace(mut s.servers, [])
+                let i: u64 = 0
+                for x in move all {
+                    if i != gone { s.servers.push(move x) }
+                    i += 1
+                }
+                servers_changed(mut s, mut out)
+            }
+            s.popup = .Some(.Settings)
+        }
+        // A fresh form each time: nothing typed before stays in it.
+        .Open(kind) => s.form = app.ServerForm { kind }
+        .Name(t) => s.form.name = t.clone()
+        .Target(t) => s.form.target = t.clone()
+        .Review => {
+            s.form.error = ""
+            s.form.review = []
+            match servers.parse(s.form.config.text, .User) {
+                .Some(list) => {
+                    if list.is_empty() { s.form.error = "This configuration contains no servers." }
+                    for server in list { s.form.review.push(server.clone()) }
+                }
+                .None => s.form.error = "Unreadable configuration: it needs a JSON object with \"mcpServers\"."
+            }
+        }
+        .Save => match s.form.kind {
+            .Add => if typed_server(mut s) is .Some(server) {
+                s.servers.push(move server)
+                s.form = app.ServerForm {}
+                servers_changed(mut s, mut out)
+            }
+            // Only what was reviewed; a server of the same name is replaced.
+            .Paste => if !s.form.review.is_empty() {
+                for server in s.form.review {
+                    if server_at(s, server.name) is .Some(i) { s.servers[i] = server.clone() }
+                    else { s.servers.push(server.clone()) }
+                }
+                s.form = app.ServerForm {}
+                servers_changed(mut s, mut out)
+            }
+            .Closed => {}
+        }
+        .Approve(print) => {
+            let known = false
+            for d in s.declared { if d.print == print { known = true } }
+            if known && !app.approved(s, print) {
+                s.settings.approved_servers.push(print.clone())
+                out.push(.SaveSettings)
+                restart(mut s, true, mut out)
+            }
+        }
+        .Refuse(print) => if !app.refused(s, print) { s.refused.push(print.clone()) }
+        .Revoke(print) => if app.approved(s, print) {
+            flip(mut s.settings.approved_servers, print)
+            s.refused.push(print.clone())
+            out.push(.SaveSettings)
+            restart(mut s, true, mut out)
+        }
+        .Examine(print) => if app.refused(s, print) { flip(mut s.refused, print) }
+        .Skill(name) => {
+            flip(mut s.settings.skills_off, name)
+            out.push(.SaveSettings)
+            restart(mut s, true, mut out)
+        }
+        .Pick(ix) => {
+            let found = app.slash(s)
+            if ix < found.len() {
+                let name = s.skills[found[ix]].name.clone()
+                app.use_skill(mut s, name)
+                s.slash_ix = 0
+                out.push(.Focus(.Composer))
+            }
+        }
+    }
+    out
+}

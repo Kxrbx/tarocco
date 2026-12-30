@@ -1,0 +1,299 @@
+namespace app
+
+fn local_server(name: str, enabled: bool) -> contract.Server {
+    contract.Server { name: name.clone(), link: .Stdio { command: "node", args: [], env: [] }, enabled, scope: .User }
+}
+
+fn a_skill(name: str, scope: contract.Scope, in_claude: bool) -> contract.Skill {
+    contract.Skill { name: name.clone(), description: "d", dir: "", scope, by_model: true, by_user: true, in_claude }
+}
+
+fn a_project_server(name: str, print: str) -> app.Declared {
+    app.Declared { server: contract.Server { name: name.clone(), link: .Stdio { command: "node", args: [], env: [] }, enabled: true, scope: .Project }, print: print.clone() }
+}
+
+fn bare() -> app.State {
+    let s = app.State.new(tools.Settings {
+        provider: .OpenCodeGo, model: "m", mode: .Manual, theme: "light", gateway_url: ""
+        projects: ["C:\\a\\one"], trusted: ["C:\\a\\one"]
+    })
+    s.demo = true
+    s
+}
+
+fn type_in(mut s: app.State, text: str) -> Vec<app.Action> needs { std.sys.Fs } {
+    s.composer.select_all()
+    app.update(mut s, .Input { field: .Composer, op: .Insert(text.clone()) })
+}
+
+fn names(list: Vec<contract.Server>) -> str {
+    let out = ""
+    for x in list { out.push("${x.name};") }
+    out
+}
+
+fn stops_engine(out: Vec<app.Action>) -> bool {
+    for a in out { if a is .Tell { slot: _, cmd: .Shutdown } { return true } }
+    false
+}
+
+test "a command line is cut into words, quotes group, an open quote is refused" {
+    let words = app.split_command("  npx  -y \"C:\\My Projects\\a\" \"\" ") ?? []
+    assert words.len() == 4
+    assert words[2] == "C:\\My Projects\\a"
+    assert words[3] == ""
+    assert app.split_command("node \"a b") is .None
+}
+
+test "a bad NAME=value line is named by its number, never quoted" {
+    let problem = ""
+    let good = app.read_pairs("A=1\n\n B = x=y \n", mut problem) ?? []
+    assert good.len() == 2
+    assert good[1].name == "B" && good[1].value == "x=y"
+    assert app.read_pairs("A=1\nsk-secret-no-sign", mut problem) is .None
+    assert problem.contains("Line 2") && !problem.contains("secret")
+}
+
+test "masking hides literal values and keeps variable names" {
+    assert app.mask("abc123") == "••••"
+    assert app.mask("Bearer $${TOKEN}") == "•••• $${TOKEN}"
+    assert app.mask("$${TOKEN:-abc123}") == "$${TOKEN}"
+    assert app.mask("$${oops") == "••••"
+    assert app.shown_value("API_TOKEN", "abc123") == "••••"
+    assert app.shown_value("REGION", "europe") == "europe"
+}
+
+test "the / menu filters names, leaves paths alone, and closes on Escape" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.skills = [a_skill("commit", .User, true), a_skill("compile", .User, false), a_skill("deploy", .Project, true)]
+        let _ = type_in(mut s, "/")
+        assert app.slash(s).len() == 3
+        let _ = type_in(mut s, "/com")
+        let hits = app.slash(s)
+        assert hits.len() == 2 && hits[0] == 0
+        for plain in ["/usr/bin", "/com ", "a /com", "/zzz", "/co.txt"] {
+            let _ = type_in(mut s, plain)
+            assert app.slash(s).is_empty()
+        }
+        let _ = type_in(mut s, "/dep")
+        let _ = app.update(mut s, .Escape)
+        assert app.slash(s).is_empty()
+        assert s.composer.text == "/dep"
+        let _ = type_in(mut s, "/de")
+        assert app.slash(s).len() == 1
+    }
+}
+
+test "with the menu open Enter and Tab complete the skill instead of sending" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.skills = [a_skill("commit", .User, true), a_skill("compare", .User, true)]
+        let _ = type_in(mut s, "/com")
+        let _ = app.update(mut s, .Arrow(true))
+        let out = app.update(mut s, .Input { field: .Composer, op: .Submit })
+        assert s.composer.text == "/compare "
+        for a in out { assert !(a is .Start { .. }) }
+        let _ = type_in(mut s, "/com")
+        let _ = app.update(mut s, .Complete)
+        assert s.composer.text == "/commit "
+    }
+}
+
+test "only the skills usable with the service and switched on are offered" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.skills = [a_skill("one", .User, true), a_skill("two", .User, false), a_skill("three", .User, true)]
+        s.settings.skills_off = ["three"]
+        let _ = type_in(mut s, "/")
+        assert app.slash(s).len() == 2
+        s.settings.provider = .Claude
+        assert app.slash(s).len() == 1
+        assert app.job_skills(s, s.skills).len() == 2
+    }
+}
+
+test "an engine gets the servers that are on and the project ones approved as they read now" {
+    let s = bare()
+    s.servers = [local_server("a", true), local_server("b", false)]
+    s.settings.approved_servers = ["ok", "also"]
+    let job = contract.Job { provider: .OpenCodeGo, model: "m", mode: .Manual, cwd: "C:\\a\\one", session: "", base_url: "", key: "", history: [] }
+    // "changed" is the print of a definition edited since it was approved.
+    let full = app.equipped(s, move job, [], [a_project_server("p", "ok"), a_project_server("q", "changed"), a_project_server("A", "also")])
+    assert names(full.servers) == "a;p;"
+}
+
+test "approving takes a definition that was shown, and the engine restarts for it" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.threads.push(thread("x", "t", "C:\\a\\one", 1))
+        s.current = "x"
+        let _ = send_text(mut s, "hello")
+        let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
+        s.declared = [a_project_server("p", "print-1")]
+        assert app.unanswered(s).len() == 1
+        assert app.update(mut s, .Ext(.Approve("forged"))).is_empty()
+        assert s.settings.approved_servers.is_empty()
+        let out = app.update(mut s, .Ext(.Approve("print-1")))
+        assert s.settings.approved_servers.len() == 1
+        assert stops_engine(out)
+        assert app.unanswered(s).is_empty()
+        let _ = app.update(mut s, .Ext(.Revoke("print-1")))
+        assert s.settings.approved_servers.is_empty()
+        assert app.refused(s, "print-1")
+    }
+}
+
+test "a switch waits for the running turn, then stops that engine, Claude included" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        s.servers = [local_server("a", true)]
+        let _ = send_text(mut s, "hello")
+        let out = app.update(mut s, .Ext(.Toggle("a")))
+        assert !s.servers[0].enabled
+        assert !stops_engine(out)
+        assert stops_engine(app.apply_event(mut s, 0, .TurnEnd { error: "" }))
+        let _ = send_text(mut s, "again")
+        let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
+        assert stops_engine(app.update(mut s, .Ext(.Skill("commit"))))
+        assert s.settings.skills_off.len() == 1
+    }
+}
+
+test "a server is removed only once confirmed, and Escape goes back to the list" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.servers = [local_server("a", true), local_server("b", true)]
+        let _ = app.apply(mut s, .OpenSettings(.Servers))
+        assert app.update(mut s, .Ext(.ConfirmRemove)).is_empty()
+        let _ = app.update(mut s, .Ext(.Remove("a")))
+        assert s.servers.len() == 2
+        let _ = app.update(mut s, .Escape)
+        assert s.popup == .Some(.Settings)
+        assert s.servers.len() == 2
+        let _ = app.update(mut s, .Ext(.Remove("a")))
+        let _ = app.update(mut s, .Ext(.ConfirmRemove))
+        assert names(s.servers) == "b;"
+        assert s.popup == .Some(.Settings)
+    }
+}
+
+test "the add form refuses what cannot run and keeps nothing once closed" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.servers = [local_server("Taken", true)]
+        let _ = app.apply(mut s, .OpenSettings(.Servers))
+        let _ = app.update(mut s, .Ext(.Open(.Add)))
+        for (name, target) in [("", "node"), ("taken", "node"), ("x", ""), ("x", "http://example.com/mcp"), ("x", "node \"a")] {
+            let _ = app.update(mut s, .Ext(.Name(name.clone())))
+            let _ = app.update(mut s, .Ext(.Target(target.clone())))
+            assert app.update(mut s, .Ext(.Save)).is_empty()
+            assert !s.form.error.is_empty()
+        }
+        let _ = app.update(mut s, .Ext(.Target("https://example.com/mcp")))
+        let _ = app.update(mut s, .Input { field: .Vars, op: .Insert("Authorization=Bearer abc") })
+        let out = app.update(mut s, .Ext(.Save))
+        assert s.servers.len() == 2
+        assert s.form.kind == .Closed && s.form.vars.text.is_empty()
+        let saved = false
+        for a in out { if a is .SaveServers { saved = true } }
+        assert saved
+        let _ = app.update(mut s, .Ext(.Open(.Add)))
+        let _ = app.update(mut s, .Input { field: .Vars, op: .Insert("K=v") })
+        let _ = app.apply(mut s, .ClosePopup)
+        assert s.form.vars.text.is_empty()
+    }
+}
+
+test "only a reviewed configuration is saved, and editing it asks for a new review" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.servers = [local_server("a", true)]
+        let _ = app.update(mut s, .Ext(.Open(.Paste)))
+        assert app.update(mut s, .Ext(.Save)).is_empty()
+        s.form.review = [local_server("a", false), local_server("b", true)]
+        let _ = app.update(mut s, .Input { field: .Config, op: .Insert("{") })
+        assert s.form.review.is_empty()
+        s.form.review = [local_server("a", false), local_server("b", true)]
+        let _ = app.update(mut s, .Ext(.Save))
+        assert names(s.servers) == "a;b;"
+        assert !s.servers[0].enabled
+    }
+}
+
+test "a pasted configuration is read, and a saved list reads back as it was" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        let _ = app.update(mut s, .Ext(.Open(.Paste)))
+        let _ = app.update(mut s, .Input { field: .Config, op: .Insert(r#"{"mcpServers":{"a":{"command":"npx","args":["-y","x"],"env":{"K":"v"}}}}"#) })
+        let _ = app.update(mut s, .Ext(.Review))
+        assert s.form.error.is_empty()
+        assert s.form.review.len() == 1
+        assert app.target_of(s.form.review[0]) == "npx -y x"
+        let list: Vec<contract.Server> = [local_server("b", false), s.form.review[0].clone()]
+        let back = servers.parse(servers.render(list), .User) ?? []
+        assert back.len() == 2
+        for x in back {
+            assert x.enabled == (x.name == "a")
+            if x.name == "a" { assert app.pairs_of(x).len() == 1 }
+        }
+    }
+}
+
+test "what an engine says of its servers shows until it stops" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        let _ = send_text(mut s, "hello")
+        let _ = app.apply_event(mut s, 0, .Server { name: "a", state: .Starting, tools: 0, error: "" })
+        let _ = app.apply_event(mut s, 0, .Server { name: "a", state: .Ready, tools: 2, error: "" })
+        let (text, _) = app.status_of(s, "a")
+        assert text == "connected · 2 tools"
+        let _ = app.apply_event(mut s, 0, .TurnEnd { error: "" })
+        let _ = app.update(mut s, .Ext(.Skill("commit")))
+        let (after, _) = app.status_of(s, "a")
+        assert after == "stopped"
+    }
+}
+
+test "an untrusted folder gives no skill and no server of its own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tarocco-r5")?
+        let root = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fake = std.sys.EnvMap.from([("USERPROFILE", "$root\\me")])?
+        std.sys.Fs.make_dir_all("$root\\me\\.claude\\skills\\personal")?
+        std.sys.write_text("$root\\me\\.claude\\skills\\personal\\SKILL.md", "---\nname: personal\ndescription: Of mine\n---\nx\n")?
+        std.sys.Fs.make_dir_all("$root\\p\\.claude\\skills\\project")?
+        std.sys.write_text("$root\\p\\.claude\\skills\\project\\SKILL.md", "---\nname: project\ndescription: From the project\n---\nx\n")?
+        std.sys.write_text("$root\\p\\.mcp.json", r#"{"mcpServers":{"a":{"command":"node"}}}"#)?
+        provide { std.sys.Env.Fixed(fake) } {
+            let (found, declared) = app.read_extras("$root\\p", false)
+            assert found.len() == 1 && found[0].name == "personal"
+            assert declared.is_empty()
+            let (found, declared) = app.read_extras("$root\\p", true)
+            assert found.len() == 2
+            assert declared.len() == 1
+            assert !declared[0].print.is_empty()
+        }
+    }
+}
+
+test "trust taken back removes what the project declared from the screen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("tarocco-r5t")?
+        let root = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fake = std.sys.EnvMap.from([("APPDATA", "$root\\appdata")])?
+        provide { std.sys.Env.Fixed(fake) } {
+            let s = bare()
+            s.declared = [a_project_server("p", "x")]
+            s.skills = [a_skill("me", .User, true), a_skill("project", .Project, true)]
+            let _ = app.handle(mut s, .B(.ToggleSidebar))
+            assert s.declared.len() == 1
+            s.settings.trusted = []
+            let _ = app.handle(mut s, .B(.ToggleSidebar))
+            assert s.declared.is_empty()
+            assert s.skills.len() == 1
+        }
+    }
+}

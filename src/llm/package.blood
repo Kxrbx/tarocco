@@ -2,10 +2,7 @@ Package {
     name: "llm"
     deps: [
         Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "net", source: .Path { path: "../net" }, allow_ffi: true }
         Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["bh_*"]
-        windows: Link { c_sources: ["http.c"], libs: ["winhttp"] }
-    }
 }

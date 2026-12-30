@@ -1,4 +1,4 @@
-/// Drawing of diffs: the review with Garder / Annuler, and the read-only previews.
+/// Drawing of diffs: the review with Keep / Revert, and the read-only previews.
 namespace blocks
 
 /// Rows `[start, end)` as one node: backgrounds, line numbers, marker and wrapped text.
@@ -63,7 +63,7 @@ fn note_row<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, text: str) {
 }
 
 fn unchanged(n: u64) -> str {
-    if n == 1 { "⋯ 1 ligne inchangée" } else { "⋯ $n lignes inchangées" }
+    if n == 1 { "⋯ 1 unchanged line" } else { "⋯ $n unchanged lines" }
 }
 
 /// The rows to draw in a capped preview: very long lines are cut too. Returns how many were.
@@ -74,7 +74,7 @@ fn clip_rows(rows: Vec<blocks.Row>, take: u64, cap: u64) -> (Vec<blocks.Row>, u6
         let text = rows[i].text.clone()
         if cap != std.u64.MAX && text.len() > 600 {
             text = text[0..text.floor_char_boundary(600)].clone()
-            text.push(" … (ligne tronquée)")
+            text.push(" … (line truncated)")
             cut += 1
         }
         out.push(blocks.Row { kind: rows[i].kind, old: rows[i].old, new: rows[i].new, text })
@@ -123,10 +123,10 @@ fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str,
 
 fn kind_badge(k: blocks.FileKind) -> str {
     match k {
-        .New => "Nouveau"
-        .Deleted => "Supprimé"
-        .Renamed => "Renommé"
-        .Binary => "Binaire"
+        .New => "New"
+        .Deleted => "Deleted"
+        .Renamed => "Renamed"
+        .Binary => "Binary"
         .Modified => ""
     }
 }
@@ -158,11 +158,11 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
         let ix: u64 = 0
         if f.hunks.len() == 0 {
             let why = match f.kind {
-                .Binary => "Fichier binaire : aperçu indisponible"
-                .Renamed => "Renommé sans modification du contenu"
-                .New => "Nouveau fichier vide"
-                .Deleted => "Fichier vide supprimé"
-                .Modified => "Aucune ligne modifiée (droits ou mode du fichier)"
+                .Binary => "Binary file: no preview available"
+                .Renamed => "Renamed without content changes"
+                .New => "New empty file"
+                .Deleted => "Deleted empty file"
+                .Modified => "No lines changed (file permissions or mode)"
             }
             note_row(mut v, ix, p, why)
         }
@@ -170,7 +170,7 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
         let previous_end: u64 = 1
         for hi in 0..f.hunks.len() {
             if budget == 0 {
-                note_row(mut v, ix, p, "… suite non affichée : ouvrez le fichier pour tout relire")
+                note_row(mut v, ix, p, "… rest not shown: open the file to read it all")
                 break
             }
             let h_start = f.hunks[hi].a_start
@@ -184,8 +184,8 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
                 let range = "@@ −${f.hunks[hi].a_start},${f.hunks[hi].a_count} +${f.hunks[hi].b_start},${f.hunks[hi].b_count} @@"
                 say(mut v, "r", range, p.muted_fg, 11.0, ui.FACE_MONO)
                 v.spacer("s", .Fill, .Fixed { pt: 1.0 })
-                button(mut v, "u", "Annuler", p, .Ghost, .RevertHunk { file: path.clone(), hunk: hi })
-                button(mut v, "k", "Garder", p, .Soft, .KeepHunk { file: path.clone(), hunk: hi })
+                button(mut v, "u", "Revert", p, .Ghost, .RevertHunk { file: path.clone(), hunk: hi })
+                button(mut v, "k", "Keep", p, .Soft, .KeepHunk { file: path.clone(), hunk: hi })
             }
             ix += 1
             for s in stretches(f.hunks[hi].rows) {
@@ -213,8 +213,8 @@ fn review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, pat
         let frame = framed(mut v, p.card, p.border, 16.0)
         v.col("empty", ui.Box { style: frame, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 32.0) }) { mut v =>
             icon(mut v, "i", "checkmark.circle", p.muted_fg, 22.0)
-            say(mut v, "t", "Aucune modification à relire", p.fg, 15.0, ui.FACE_SEMIBOLD)
-            say(mut v, "s", "Les fichiers modifiés par l’agent apparaîtront ici.", p.muted_fg, 13.0, ui.FACE_REGULAR)
+            say(mut v, "t", "No changes to review", p.fg, 15.0, ui.FACE_SEMIBOLD)
+            say(mut v, "s", "Files changed by the agent will appear here.", p.muted_fg, 13.0, ui.FACE_REGULAR)
         }
         return
     }
@@ -226,7 +226,7 @@ fn review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, pat
     }
     v.row("sum", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
         let n = files.len()
-        say(mut v, "t", if n == 1 { "1 fichier modifié" } else { "$n fichiers modifiés" }, p.fg, 14.0, ui.FACE_SEMIBOLD)
+        say(mut v, "t", if n == 1 { "1 file changed" } else { "$n files changed" }, p.fg, 14.0, ui.FACE_SEMIBOLD)
         say(mut v, "a", "+$add", p.plus, 12.5, ui.FACE_MONO)
         say(mut v, "d", "−$del", p.minus, 12.5, ui.FACE_MONO)
     }

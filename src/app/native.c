@@ -14,7 +14,7 @@ size_t app_pick_folder(uint8_t *out, size_t cap) {
         DWORD options = 0;
         IFileOpenDialog_GetOptions(dlg, &options);
         IFileOpenDialog_SetOptions(dlg, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-        IFileOpenDialog_SetTitle(dlg, L"Choisir le dossier du projet");
+        IFileOpenDialog_SetTitle(dlg, L"Choose project folder");
         IShellItem *item = NULL;
         if (SUCCEEDED(IFileOpenDialog_Show(dlg, GetActiveWindow())) && SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item))) {
             PWSTR path = NULL;

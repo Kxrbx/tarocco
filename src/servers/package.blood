@@ -1,0 +1,9 @@
+Package {
+    name: "servers"
+    deps: [
+        Dep { name: "contract", source: .Path { path: "../contract" } }
+        Dep { name: "tools", source: .Path { path: "../tools" }, allow_ffi: true }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "net", source: .Path { path: "../net" }, allow_ffi: true }
+    ]
+}

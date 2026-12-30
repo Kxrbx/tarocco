@@ -1,0 +1,6 @@
+Package {
+    name: "skills"
+    deps: [
+        Dep { name: "contract", source: .Path { path: "../contract" } }
+    ]
+}

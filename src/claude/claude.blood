@@ -95,11 +95,11 @@ fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Co
     }
     // An empty list would start the CLI with no environment at all.
     if env.is_empty() {
-        claude.end_turn(mut st, "impossible de lire les variables d'environnement")
+        claude.end_turn(mut st, "Unable to read environment variables")
         return
     }
     let .Some(exe) = claude.locate(env, st.cwd) else {
-        claude.end_turn(mut st, "Claude Code (claude.exe) est introuvable, installez-le puis réessayez")
+        claude.end_turn(mut st, "Claude Code (claude.exe) not found. Install it and try again")
         return
     }
     let cmd = command_line(exe, env, st)
@@ -111,7 +111,7 @@ fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Co
         let _ = try child.wait_within(3_000_000_000)
         child.abort()
     } catch {
-        _ => claude.end_turn(mut st, "impossible de lancer Claude Code dans ce dossier")
+        _ => claude.end_turn(mut st, "Unable to start Claude Code in this folder")
     }
 }
 
@@ -156,7 +156,7 @@ fn pump(mut child: std.sys.IoChild, mut st: claude.State, cmds: std.sync.Channel
         let _ = drain_stderr(mut child, mut errors)
         forward(mut st, events)
         if !st.ready && silent > 90_000_000_000 {
-            st.why = "Claude Code ne répond pas"
+            st.why = "Claude Code is not responding"
             st.drop = true
         }
     }
