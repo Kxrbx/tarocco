@@ -29,6 +29,14 @@ Keys are encrypted for your Windows account.
 
 See [ROADMAP.md](ROADMAP.md) for what comes next.
 
+## License
+
+Copyright (C) 2026 Kxrbx
+
+Tarocco is free software under the [GNU General Public License](LICENSE), version 3 or, at your option, any later version. You may use, study, change and share it; if you distribute a modified version, its source must stay available under the same license. It comes with no warranty.
+
+Third-party parts keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Credits
 
 The interface is a rewrite in Blood of ideas and values from [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
