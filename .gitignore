@@ -1,0 +1,9 @@
+/toolchain/
+/work/
+/build/
+/probes/
+/.claude/
+/docs/research/
+/docs/screens/defects/
+.env*
+*.key
