@@ -1,18 +1,19 @@
 // Draws the settings pages.
 namespace app
 
-fn provider_hint(p: contract.Provider) -> str {
+/// Where a provider's key comes from, in a few words.
+fn provider_origin(p: contract.Provider) -> str {
     match p {
-        .Claude => "Runs Claude Code on this PC; you sign in there."
-        .OpenCodeGo => "Key from opencode.ai"
-        .OpenGateway => "OpenAI-compatible gateway; its address can be changed below."
-        .OpenAI => "Key from platform.openai.com"
-        .Gemini => "Key from Google AI Studio"
-        .XAI => "Key from console.x.ai"
-        .DeepSeek => "Key from platform.deepseek.com"
-        .Mistral => "Key from console.mistral.ai"
-        .Groq => "Key from console.groq.com"
-        .OpenRouter => "Key from openrouter.ai"
+        .Claude => "Claude Code"
+        .OpenCodeGo => "opencode.ai"
+        .OpenGateway => "OpenAI-compatible gateway"
+        .OpenAI => "platform.openai.com"
+        .Gemini => "Google AI Studio"
+        .XAI => "console.x.ai"
+        .DeepSeek => "platform.deepseek.com"
+        .Mistral => "console.mistral.ai"
+        .Groq => "console.groq.com"
+        .OpenRouter => "openrouter.ai"
     }
 }
 
@@ -41,11 +42,14 @@ fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, provider: con
     let focused = s.focus == .Some(field)
     let box = v.style(ui.Style { bg: .Some(t.field), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
     let hint = if saved { "Key saved, paste another to replace it" } else { "Paste your API key" }
-    v.col("$key-box", ui.Box { style: box }) { mut v =>
+    v.col("$key-box", ui.Box { w: .Fixed { pt: width }, style: box }) { mut v =>
         text_area(t, mut v, key, e, field, focused, hint, width, 1, 13.5, false)
     }
-    v.row("$key-save", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        button(t, mut v, "save", "Save key", false, .B(.SaveKey(provider)))
+    // Nothing to save before something is typed or pasted.
+    let typed = !e.text.is_empty()
+    if !typed && !saved && s.saved != "-$key" && s.saved != "!$key" { return }
+    v.row("$key-save", ui.Box { w: .Fixed { pt: width }, align: .Center, gap: 8.0 }) { mut v =>
+        if typed { button(t, mut v, "save", "Save key", false, .B(.SaveKey(provider))) }
         if saved { button(t, mut v, "remove", "Remove key", false, .B(.RemoveKey(provider))) }
         if s.saved == key { say(mut v, "ok", "Key saved", t.add, 12.0, ui.FACE_REGULAR) }
         if s.saved == "-$key" { say(mut v, "gone", "Key removed", t.muted_fg, 12.0, ui.FACE_REGULAR) }
@@ -53,28 +57,33 @@ fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, provider: con
     }
 }
 
+/// One provider: a row, and under it, once opened, the key and what else it needs.
+/// `app.blood` finds the key field as `card-<slug>`, `key-<slug>-box`, `key-<slug>`.
 fn provider_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: contract.Provider, width: f32) {
     let slug = contract.provider_slug(p)
     let has = app.has_key(s, p)
+    let fold = "app:prov:$slug"
+    let open = s.open(fold)
     let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
-    v.col("card-$slug", ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
-        v.row("top-$slug", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+    v.col("card-$slug", ui.Box { w: .Fixed { pt: width }, align: .Center, gap: 8.0, pad: ui.Insets { bottom: if open { 12.0 } else { 0.0 } }, style: card }) { mut v =>
+        let head = v.style(ui.Style { radius: 10.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.hover2), focus_for: v.scope_id().child("top-$slug") })
+        v.row("top-$slug", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 44.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: head }) { mut v =>
+            v.on_click(.B(.ToggleFold(fold)))
             say(mut v, "dot", "●", if has { t.add } else { t.muted_fg }, 8.5, ui.FACE_REGULAR)
             say(mut v, "n", contract.provider_label(p), t.fg, 13.5, ui.FACE_SEMIBOLD)
+            say(mut v, "from", provider_origin(p), t.muted_fg, 12.0, ui.FACE_REGULAR)
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            let badge = filled(mut v, t.field, 6.0)
-            let label = if has { "Key saved" } else { "No key" }
-            let bw = v.measure_text(label, font(10.5, ui.FACE_MONO)) + 14.0
-            v.row("badge", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: badge }) { mut v =>
-                say(mut v, "t", label, t.muted_fg, 10.5, ui.FACE_MONO)
-            }
+            say(mut v, "key", if has { "Key saved" } else { "Add key" }, if has { t.muted_fg } else { t.fg }, 12.0, ui.FACE_MEDIUM)
+            icon(mut v, "i", if open { "chevron.down" } else { "chevron.right" }, t.muted_fg, 11.0)
         }
-        say(mut v, "hint", provider_hint(p), t.muted_fg, 12.0, ui.FACE_REGULAR)
+        if !open { return }
         if p is .OpenGateway {
-            say(mut v, "urll", "Address", t.muted_fg, 11.5, ui.FACE_MEDIUM)
-            search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
-            if !app.valid_base_url(s.settings.gateway_url) {
-                say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+            v.col("urll", ui.Box { w: .Fixed { pt: width - 24.0 }, gap: 4.0 }) { mut v =>
+                say(mut v, "l", "Address", t.muted_fg, 11.5, ui.FACE_MEDIUM)
+                search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
+                if !app.valid_base_url(s.settings.gateway_url) {
+                    say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+                }
             }
         }
         key_field(s, t, mut v, p, has, width - 24.0)
@@ -82,11 +91,11 @@ fn provider_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: contra
 }
 
 fn settings_nav(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, symbol: str, label: str, on: bool, move msg: app.Msg) {
-    let st = if on {
-        v.style(ui.Style { bg: .Some(t.hover2), radius: 8.0 })
-    } else {
-        v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
-    }
+    let st = v.style(ui.Style {
+        radius: 8.0, bg: if on { .Some(t.hover2) } else { .None }
+        hover_bg: .Some(if on { t.hover2 } else { t.hover }), pressed_bg: .Some(t.hover2)
+        focus_for: v.scope_id().child("page-$key")
+    })
     v.row("page-$key", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0), style: st }) { mut v =>
         v.on_click(move msg)
         icon(mut v, "i", symbol, if on { t.fg } else { t.muted_fg }, 14.0)
@@ -112,8 +121,11 @@ fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f
                 settings_nav(t, mut v, "servers", "tray", "MCP servers", s.page == .Servers, .B(.OpenSettings(.Servers)))
                 settings_nav(t, mut v, "skills", "sparkles", "Skills", s.page == .Skills, .B(.OpenSettings(.Skills)))
             }
-            v.spacer("g", .Fill, .Fixed { pt: 1.0 })
-            say(mut v, "ver", "Tarocco 0.1.0", t.muted_fg, 11.0, ui.FACE_REGULAR)
+            v.spacer("g", .Fixed { pt: 1.0 }, .Fill)
+            // Its left edge is the page icons' one.
+            v.col("foot", ui.Box { pad: ui.Insets { left: 9.0 } }) { mut v =>
+                say(mut v, "ver", "Tarocco 0.1.0", t.muted_fg, 11.0, ui.FACE_REGULAR)
+            }
         }
         let line = filled(mut v, t.border, 0.0)
         v.rect("vline", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
@@ -128,7 +140,8 @@ fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f
             }
             hline(mut v, "rline", t.hairline)
             v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
-                v.col("sections", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+                // The nine providers' rows fit without scrolling.
+                v.col("sections", ui.Box { gap: if s.page == .Providers { 6.0 } else { 10.0 }, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
                     match s.page {
                         .General => general_page(s, t, mut v, inner)
                         .Providers => providers_page(s, t, mut v, inner)
@@ -141,19 +154,33 @@ fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f
     }
 }
 
+/// A tiny window in a theme's colours.
+fn swatch(mut v: ui.View<app.Msg>, key: str, bg: u32, fg: u32, line: u32, width: f32, corners: [f32; 4]) {
+    let sw = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(bg, 1.0)), border: .Some(ui.Color.from_rgb(line, 1.0)), border_w: 1.0, radii: .Some(ui.CornerRadii { tl: corners[0], tr: corners[1], br: corners[2], bl: corners[3] }) })
+    let wide = width >= 28.0
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 20.0 }, gap: 3.0, pad: ui.Insets { left: if wide { 5.0 } else { 3.0 }, top: 4.0 }, style: sw }) { mut v =>
+        let a = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(fg, 1.0)), radius: 2.0 })
+        v.rect("a", ui.Box { w: .Fixed { pt: if wide { 12.0 } else { 8.0 } }, h: .Fixed { pt: 3.0 }, style: a })
+        let b = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0285FF, 1.0)), radius: 2.0 })
+        v.rect("b", ui.Box { w: .Fixed { pt: if wide { 8.0 } else { 6.0 } }, h: .Fixed { pt: 3.0 }, style: b })
+    }
+}
+
 fn theme_card(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, sample_bg: u32, sample_fg: u32, sample_line: u32, on: bool, width: f32, move msg: app.Msg) {
     let st = v.style(ui.Style {
         bg: .Some(if on { t.popover } else { t.bg }), border: .Some(if on { t.ring } else { t.border }), border_w: 1.0, radius: 10.0
-        hover_bg: .Some(t.hover)
+        hover_bg: .Some(t.hover), pressed_bg: .Some(t.hover2), focus_for: v.scope_id().child(key)
     })
     v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 66.0 }, justify: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
         v.on_click(move msg)
-        let sw = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(sample_bg, 1.0)), border: .Some(ui.Color.from_rgb(sample_line, 1.0)), border_w: 1.0, radius: 6.0 })
-        v.col("sw", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 20.0 }, gap: 3.0, pad: ui.Insets { left: 5.0, top: 4.0 }, style: sw }) { mut v =>
-            let a = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(sample_fg, 1.0)), radius: 2.0 })
-            v.rect("a", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 3.0 }, style: a })
-            let b = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0285FF, 1.0)), radius: 2.0 })
-            v.rect("b", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 3.0 }, style: b })
+        if key == "system" {
+            // Half light, half dark: it follows Windows.
+            v.row("sw", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+                swatch(mut v, "light", 0xFAFAFB, 0x1F2124, 0xE0E2E5, 14.0, [6.0, 0.0, 0.0, 6.0])
+                swatch(mut v, "dark", 0x17181A, 0xF2F3F4, 0x3A3C40, 14.0, [0.0, 6.0, 6.0, 0.0])
+            }
+        } else {
+            swatch(mut v, "sw", sample_bg, sample_fg, sample_line, 28.0, [6.0, 6.0, 6.0, 6.0])
         }
         say(mut v, "l", label, if on { t.fg } else { t.muted_fg }, 12.5, ui.FACE_MEDIUM)
     }
@@ -171,19 +198,15 @@ fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32
     let claude = if s.claude == 1 { "Connected" } else if s.claude == 2 { "Not connected" } else { "Checking…" }
     let good = s.claude == 1
     let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
-    v.col("account", ui.Box { w: .Fixed { pt: inner }, gap: 10.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
-        v.row("row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+    v.col("account", ui.Box { w: .Fixed { pt: inner }, gap: 6.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0 }) { mut v =>
             say(mut v, "dot", "●", if good { t.add } else if s.claude == 2 { t.warn_fg } else { t.muted_fg }, 8.5, ui.FACE_REGULAR)
-            v.col("txt", ui.Box { w: .Fixed { pt: inner - 120.0 }, gap: 2.0 }) { mut v =>
-                say(mut v, "n", "Claude", t.fg, 13.5, ui.FACE_SEMIBOLD)
-                para(mut v, "d", "Runs the official Claude Code program on this PC. You sign in there; Tarocco never sees your credentials.", inner - 120.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
-            }
+            say(mut v, "n", "Claude", t.fg, 13.5, ui.FACE_SEMIBOLD)
             v.spacer("g", .Fill, .Fixed { pt: 1.0 })
             say(mut v, "st", claude, if good { t.add } else { t.muted_fg }, 12.0, ui.FACE_REGULAR)
-        }
-        v.row("act", ui.Box { justify: .End }) { mut v =>
             button(t, mut v, "signin", if good { "Reconnect" } else { "Connect" }, !good, .B(.SignInClaude))
         }
+        para(mut v, "d", "Runs the official Claude Code program on this PC. You sign in there; Tarocco never sees your credentials.", inner - 24.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
     }
     say(mut v, "secl", "Appearance", t.muted_fg, 11.5, ui.FACE_MEDIUM)
     let tw = (inner - 16.0) / 3.0
@@ -205,6 +228,11 @@ fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32
 }
 
 fn providers_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32) {
-    for p in contract.http_providers() { provider_card(s, t, mut v, p, inner) }
+    // Those with a key first, each group in the usual order.
+    for keyed in [true, false] {
+        for p in contract.http_providers() {
+            if app.has_key(s, p) == keyed { provider_card(s, t, mut v, p, inner) }
+        }
+    }
     para(mut v, "note", "Claude uses your Claude Code sign-in; reconnect it from General.", inner, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
 }

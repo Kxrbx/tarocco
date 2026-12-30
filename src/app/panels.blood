@@ -1,38 +1,52 @@
 // Draws MCP servers and skills: their two pages of Settings, the approval card and the `/` menu.
 namespace app
 
+/// The look of a text button: its fills at rest, under the pointer and pressed, and the ring the
+/// keyboard draws around it.
+fn chip_style(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, f: ui.Font, bg: ui.Color, over: ui.Color, down: ui.Color, color: ui.Color, line: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(down), color: .Some(color)
+        border: .Some(line), border_w: 1.0, radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
+        focus_for: v.scope_id().child(key)
+    })
+}
+
 /// A small focusable text button; `solid` is the ink one.
 fn chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, move msg: app.Msg) {
     let f = font(12.0, ui.FACE_MEDIUM)
     let w = v.measure_text(label, f) + 20.0
-    let st = if solid {
-        v.style(ui.Style {
-            bg: .Some(t.primary), hover_bg: .Some(ui.Color.over_srgb(t.primary, t.bg, 0.15))
-            color: .Some(t.primary_fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover)
-            color: .Some(t.fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
-        })
-    }
+    let st = if solid { ink_chip(t, mut v, key, f) } else { chip_style(t, mut v, key, f, t.popover, t.hover, t.hover2, t.fg, t.border) }
     v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
 }
+
+fn ink_chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, f: ui.Font) -> ui.StyleId {
+    let over = ui.Color.over_srgb(t.primary, t.bg, 0.15)
+    let down = ui.Color.over_srgb(t.primary, t.bg, 0.25)
+    chip_style(t, mut v, key, f, t.primary, over, down, t.primary_fg, ui.Color.clear())
+}
+
+/// An answer to an approval card, the size of a permission card's: Refuse is quiet, Approve ink.
+fn answer_button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, move msg: app.Msg) {
+    let f = font(13.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(label, f) + 24.0
+    let none = ui.Color.clear()
+    let st = if solid { ink_chip(t, mut v, key, f) } else { chip_style(t, mut v, key, f, none, t.hover, t.hover2, t.muted_fg, none) }
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+fn chip_width(mut v: ui.View<app.Msg>, label: str) -> f32 { v.measure_text(label, font(12.0, ui.FACE_MEDIUM)) + 20.0 }
 
 /// A soft toggle for Enabled / Disabled rows.
 fn toggle_chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, on: bool, move msg: app.Msg) {
     let f = font(12.0, ui.FACE_MEDIUM)
-    let w = v.measure_text(label, f) + 20.0
+    let w = chip_width(mut v, label)
     let st = if on {
-        v.style(ui.Style {
-            bg: .Some(t.accent_tint), hover_bg: .Some(ui.Color.mix_srgb(t.accent_tint, t.blue, 0.12))
-            color: .Some(t.blue), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
-        })
+        let over = ui.Color.mix_srgb(t.accent_tint, t.blue, 0.12)
+        let down = ui.Color.mix_srgb(t.accent_tint, t.blue, 0.2)
+        // The text blue: the fill blue does not read on the tint.
+        chip_style(t, mut v, key, f, t.accent_tint, over, down, blocks.pal(t.dark).accent, ui.Color.clear())
     } else {
-        v.style(ui.Style {
-            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover)
-            color: .Some(t.muted_fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
-        })
+        chip_style(t, mut v, key, f, t.popover, t.hover, t.hover2, t.muted_fg, t.border)
     }
     v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
 }
@@ -110,8 +124,8 @@ fn server_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, i
         let warning = if local { "Approving runs this program on this PC, with your rights." } else { "Approving contacts this address and sends it the above." }
         para(mut v, "warn", warning, inner, t.warn_fg, 13.0, ui.FACE_REGULAR, 3)
         v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
-            chip(t, mut v, "no", "Refuse", false, .Ext(.Refuse(print.clone())))
-            if whole { chip(t, mut v, "yes", "Approve", true, .Ext(.Approve(print.clone()))) }
+            answer_button(t, mut v, "no", "Refuse", false, .Ext(.Refuse(print.clone())))
+            if whole { answer_button(t, mut v, "yes", "Approve", true, .Ext(.Approve(print.clone()))) }
         }
     }
 }
@@ -246,12 +260,13 @@ fn skills_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32)
             let on = app.skill_on(s, name)
             let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
             v.row("k$i", ui.Box { w: .Fixed { pt: width }, align: .Start, gap: 10.0, pad: ui.Insets.all(10.0), style: card }) { mut v =>
-                v.col("text", ui.Box { w: .Fixed { pt: width - 120.0 }, gap: 2.0 }) { mut v =>
-                    para(mut v, "n", name, width - 120.0, t.fg, 13.5, ui.FACE_SEMIBOLD, 1)
-                    para(mut v, "d", s.skills[i].description, width - 120.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 2)
+                // The text takes all the toggle leaves.
+                let text = width - chip_width(mut v, if on { "Enabled" } else { "Disabled" }) - 30.0
+                v.col("text", ui.Box { w: .Fixed { pt: text }, gap: 2.0 }) { mut v =>
+                    para(mut v, "n", name, text, t.fg, 13.5, ui.FACE_SEMIBOLD, 1)
+                    para(mut v, "d", s.skills[i].description, text, t.muted_fg, 12.0, ui.FACE_REGULAR, 2)
                     if !s.skills[i].in_claude { say(mut v, "c", "Not with Claude", t.muted_fg, 11.0, ui.FACE_REGULAR) }
                 }
-                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
                 toggle_chip(t, mut v, "on", if on { "Enabled" } else { "Disabled" }, on, .Ext(.Skill(name.clone())))
             }
         }

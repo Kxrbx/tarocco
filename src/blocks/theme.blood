@@ -16,6 +16,8 @@ pub struct Pal {
     line: ui.Color
     field: ui.Color
     hover: ui.Color
+    /// A step stronger than `hover`: what is being pressed.
+    hover2: ui.Color
     code_bg: ui.Color
     accent: ui.Color
     ok: ui.Color
@@ -47,9 +49,9 @@ pub fn pal(dark: bool) -> blocks.Pal {
         blocks.Pal {
             bg: hex(0x17181A), fg: hex(0xF2F3F4), card: hex(0x232427), muted: hex(0x1F2022)
             muted_fg: hex(0xA5A8AD), border: hex(0x2E3033), line: hex(0x27282B), field: hex(0x2B2C2F)
-            hover: hex(0x313236), code_bg: hex(0x1F2022), accent: hex(0x7EC0FF), ok: hex(0x3CBB72)
+            hover: hex(0x2A2B2E), hover2: hex(0x313236), code_bg: hex(0x1F2022), accent: hex(0x7EC0FF), ok: hex(0x3CBB72)
             add_text: hex(0x5BD68B), add_bg: hex(0x263931), del_text: hex(0xFF9AA0), del_bg: hex(0x3F2C2F)
-            plus: hex(0x3CBB72), minus: hex(0xEE5C61), fail: hex(0xEE5C61), warn_text: hex(0xF68F3C)
+            plus: hex(0x3CBB72), minus: hex(0xF27177), fail: hex(0xF27177), warn_text: hex(0xF68F3C)
             warn_bg: hex(0x36281B), warn_border: hex(0x6E4A2A), primary: hex(0xF2F3F4), primary_fg: hex(0x17181A)
             s_text: hex(0xF0F6FC), s_comment: hex(0x8B949E), s_keyword: hex(0xFF7B72), s_string: hex(0xA5D6FF)
             s_const: hex(0x79C0FF), s_func: hex(0xD2A8FF), s_var: hex(0xFFA657)
@@ -58,9 +60,9 @@ pub fn pal(dark: bool) -> blocks.Pal {
         blocks.Pal {
             bg: hex(0xFAFAFB), fg: hex(0x1F2124), card: hex(0xFFFFFF), muted: hex(0xF7F8F9)
             muted_fg: hex(0x62656B), border: hex(0xECEDEF), line: hex(0xF3F4F5), field: hex(0xF2F2F3)
-            hover: hex(0xF4F5F6), code_bg: hex(0xF7F8F9), accent: hex(0x0070DD), ok: hex(0x199A4D)
+            hover: hex(0xF4F5F6), hover2: hex(0xE7E9EB), code_bg: hex(0xF7F8F9), accent: hex(0x0068CC), ok: hex(0x199A4D)
             add_text: hex(0x127A3C), add_bg: hex(0xE8F5ED), del_text: hex(0xC7363B), del_bg: hex(0xFCECEC)
-            plus: hex(0x199A4D), minus: hex(0xE3474C), fail: hex(0xE3474C), warn_text: hex(0xC25A08)
+            plus: hex(0x127A3C), minus: hex(0xC7363B), fail: hex(0xC7363B), warn_text: hex(0xAD4E05)
             warn_bg: hex(0xFDF1E5), warn_border: hex(0xF3C89B), primary: hex(0x1F2124), primary_fg: hex(0xFFFFFF)
             s_text: hex(0x1F2328), s_comment: hex(0x6E7781), s_keyword: hex(0xCF222E), s_string: hex(0x0A3069)
             s_const: hex(0x0550AE), s_func: hex(0x6639BA), s_var: hex(0x953800)
@@ -122,20 +124,44 @@ enum Kind {
     Ink
     Soft
     Outline
+    /// A ghost whose label is only drawn under the pointer or the keyboard. Its place stays.
+    Quiet
+}
+
+/// The colours of a button: at rest, under the pointer, pressed (or holding the keyboard), and
+/// the ring the keyboard draws around it.
+fn button_style<Msg>(mut v: ui.View<Msg>, key: str, p: blocks.Pal, kind: blocks.Kind, size: f32) -> ui.StyleId {
+    let (bg, over, down, color) = match kind {
+        .Ghost | .Quiet => (ui.Color.clear(), p.hover, p.hover2, p.muted_fg)
+        .Ink => (p.primary, ui.Color.mix_srgb(p.primary, p.bg, 0.15), ui.Color.mix_srgb(p.primary, p.bg, 0.25), p.primary_fg)
+        .Soft => (p.add_bg, ui.Color.mix_srgb(p.add_bg, p.ok, 0.2), p.hover2, p.add_text)
+        .Outline => (p.card, p.hover, p.hover2, p.fg)
+    }
+    let line = if kind is .Outline { p.border } else { ui.Color.clear() }
+    let quiet = kind is .Quiet
+    v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(down)
+        color: .Some(if quiet { ui.Color.clear() } else { color })
+        hover_color: .Some(color), pressed_color: .Some(color)
+        radius: 8.0, border_w: 1.0, border: .Some(line), pad: ui.Insets.xy(11.0, 4.0)
+        font: font(size, ui.FACE_MEDIUM), focus_for: v.scope_id().child(key)
+    })
 }
 
 fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: blocks.Pal, kind: blocks.Kind, move msg: Msg) {
-    let (bg, over, color) = match kind {
-        .Ghost => (ui.Color.clear(), p.hover, p.muted_fg)
-        .Ink => (p.primary, ui.Color.mix_srgb(p.primary, p.bg, 0.15), p.primary_fg)
-        .Soft => (p.add_bg, ui.Color.mix_srgb(p.add_bg, p.ok, 0.2), p.add_text)
-        .Outline => (p.card, p.hover, p.fg)
-    }
-    let line = if kind is .Outline { p.border } else { ui.Color.clear() }
-    let st = v.style(ui.Style {
-        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(color)
-        radius: 8.0, border_w: 1.0, border: .Some(line), pad: ui.Insets.xy(11.0, 4.0)
-        font: font(12.5, ui.FACE_MEDIUM)
-    })
+    let st = button_style(mut v, key, p, kind, 12.5)
     v.button_styled(key, label, st, move msg)
+}
+
+/// A button that answers a card: 32 points tall.
+fn action<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: blocks.Pal, kind: blocks.Kind, move msg: Msg) {
+    let st = button_style(mut v, key, p, kind, 13.0)
+    let w = v.measure_text(label, font(13.0, ui.FACE_MEDIUM)) + 24.0
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+/// A row that opens or acts on a click: the fills of a ghost button, and the keyboard's ring.
+/// `id` is the row's own: `scope_id().index(ix)` for a `row_ix(ix, …)`.
+fn row_style<Msg>(mut v: ui.View<Msg>, p: blocks.Pal, id: ui.Id, look: ui.Style) -> ui.StyleId {
+    v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.hover2), focus_for: id, ..look })
 }

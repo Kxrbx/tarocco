@@ -137,6 +137,11 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
         }
         .Ask { request, tool_id, tool, input, reason, target, outside, diff, server, server_tool, origin, can_always } => {
             set_tool(mut s, i, tool_id, .Waiting, "", "")
+            // The card about to show is brought into view, also from further up or another tab.
+            if thread == s.current && !s.waiting(thread) {
+                s.stick = true
+                s.last_scroll = 0.0
+            }
             s.asks.push(app.Pending {
                 thread: thread.clone(), request: request.clone(), tool_id: tool_id.clone()
                 tool: tool.clone(), input: input.clone(), reason: reason.clone()

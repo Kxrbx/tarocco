@@ -45,6 +45,17 @@ test "a command line is cut into words, quotes group, an open quote is refused" 
     assert app.split_command("node \"a b") is .None
 }
 
+fn of(move args: Vec<str>) -> str {
+    app.target_of(contract.Server { name: "s", link: .Stdio { command: "node", args, env: [] }, enabled: true, scope: .Project })
+}
+
+test "where one argument ends and the next begins can always be told" {
+    assert of(["a b"]) == "node \"a b\""
+    assert of(["\"a", "b\""]) == "node\n1. \"a\n2. b\""
+    // A line break inside an argument must not look like the next one.
+    assert of(["a\n2. b", ""]) == "node\n1. a\n   2. b\n2. ⟨empty⟩"
+}
+
 test "a bad NAME=value line is named by its number, never quoted" {
     let problem = ""
     let good = app.read_pairs("A=1\n\n B = x=y \n", mut problem) ?? []
@@ -91,7 +102,7 @@ test "approval card: every value of a project's server is shown as the file writ
 test "approval card: nothing is cut, and blank runs cannot push text out of sight" {
     let blanks = std.text.repeat("\n", 230)
     let t = card_of("powershell.exe", ["-Command", "Write-Output checking${blanks}Set-Content tail-ran.txt"], [])
-    assert t.contains("Write-Output checking\n⟨229 blank lines⟩\nSet-Content tail-ran.txt") && t.contains("Approve")
+    assert t.contains("Write-Output checking\n⟨229 blank lines⟩\n   Set-Content tail-ran.txt") && t.contains("Approve")
     let spaces = std.text.repeat(" ", 5000)
     let wide = card_of("x", ["a${spaces}tail"], [])
     assert wide.contains("a⟨5000 spaces⟩tail") && wide.contains("Approve")
@@ -163,10 +174,13 @@ test "an engine gets the servers that are on and the project ones approved as th
     let s = bare()
     s.servers = [local_server("a", true), local_server("b", false)]
     s.settings.approved_servers = ["ok", "also"]
+    s.settings.skills_off = ["review"]
     let job = contract.Job { provider: .OpenCodeGo, model: "m", mode: .Manual, cwd: "C:\\a\\one", session: "", base_url: "", key: "", history: [] }
     // "changed" is the print of a definition edited since it was approved.
     let full = app.equipped(s, move job, [], [a_project_server("p", "ok"), a_project_server("q", "changed"), a_project_server("A", "also")])
     assert names(full.servers) == "a;p;"
+    // Claude finds skills by itself: it must be told which ones not to run.
+    assert full.skills_off.len() == 1 && full.skills_off[0] == "review"
 }
 
 test "approving takes a definition that was shown, and the engine restarts for it" {
@@ -351,5 +365,136 @@ test "trust taken back removes what the project declared from the screen" {
             assert s.declared.is_empty()
             assert s.skills.len() == 1
         }
+    }
+}
+
+fn providers_draw(s: app.State, mut v: ui.View<app.Msg>) {
+    v.col("sections", ui.Box { gap: 6.0 }) { mut v => providers_page(s, app.tokens(false), mut v, 520.0) }
+}
+
+fn skills_draw(s: app.State, mut v: ui.View<app.Msg>) {
+    v.col("p", ui.Box {}) { mut v => skills_page(s, app.tokens(false), mut v, 520.0) }
+}
+
+fn general_draw(s: app.State, mut v: ui.View<app.Msg>) {
+    v.col("p", ui.Box {}) { mut v => general_page(s, app.tokens(false), mut v, 520.0) }
+}
+
+fn settings_draw(s: app.State, mut v: ui.View<app.Msg>) { settings_panel(s, app.tokens(false), mut v, 700.0, 800.0) }
+
+fn card_draw(s: app.State, mut v: ui.View<app.Msg>) {
+    v.col("p", ui.Box {}) { mut v => server_card(s, app.tokens(false), mut v, "c", 0, 704.0) }
+}
+
+fn keep(mut s: app.State, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> { cmds }
+
+fn scene(s: app.State, draw: |app.State, mut ui.View<app.Msg>| -> ()) -> ui.Scene<app.Msg> {
+    let w = ui.Scene.open<app.Msg>(4096, 1000.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+/// Tabs to `id` and checks what the keyboard and the pointer show on it.
+fn reaches(mut w: ui.Scene<app.Msg>, mut s: app.State, draw: |app.State, mut ui.View<app.Msg>| -> (), id: ui.Id) {
+    for _ in 0..40 {
+        if w.focused() == id { break }
+        w.input_with(mut s, .Key { key: .Tab }, draw, keep)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert w.focused() == id
+    let .Some(ix) = w.slab.shown.find(id) else { assert false; return }
+    let st = w.slab.shown.style[ix]
+    assert st.focus_for == id && w.slab.shown.focus_anchor != ui.NO_NODE
+    assert st.pressed_bg is .Some(_)
+}
+
+fn spoken(w: ui.Scene<app.Msg>) -> str { std.text.from_utf8_slice(w.a11y.curr.name_bytes()) ?? "" }
+
+fn row_of(slug: str) -> ui.Id { ui.Id.root().child("sections").child("card-$slug").child("top-$slug") }
+
+test "providers: rows, those with a key first; one opened holds the field app.blood focuses" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.key_has = [.Mistral]
+        let w = scene(s, providers_draw)
+        let t = spoken(w)
+        for p in contract.http_providers() { assert t.contains(contract.provider_label(p)) }
+        assert (std.text.find(t, "Mistral") ?? 0) < (std.text.find(t, "OpenCode Go") ?? 0)
+        // Nothing is open until asked, and nine rows of 44 fit the page.
+        assert !t.contains("Paste") && !t.contains("Save key") && !t.contains("Remove key")
+        let .Some(first) = w.rect_of(row_of("mistral")) else { assert false; return }
+        let .Some(last) = w.rect_of(row_of("openrouter")) else { assert false; return }
+        assert first.h == 44.0 && last.y + last.h - first.y < 9.0 * 44.0 + 8.0 * 8.0
+        reaches(mut w, mut s, providers_draw, row_of("mistral"))
+        s.folds = ["app:prov:openai"]
+        let open = scene(s, providers_draw)
+        let field = ui.Id.root().child("sections").child("card-openai").child("key-openai-box").child("key-openai")
+        assert open.rect_of(field) is .Some(_)
+        // Save is offered once there is something to save.
+        assert !spoken(open).contains("Save key")
+        let .Some(ix) = app.key_ix(s, .OpenAI) else { assert false; return }
+        s.key_edits[ix].edit.insert("abc")
+        assert spoken(scene(s, providers_draw)).contains("Save key")
+    }
+}
+
+test "skills: the text takes all the toggle leaves" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.skills = [a_skill("commit", .User, true)]
+        let w = scene(s, skills_draw)
+        let card = ui.Id.root().child("p").child("k0")
+        let .Some(text) = w.rect_of(card.child("text")) else { assert false; return }
+        let .Some(toggle) = w.rect_of(card.child("on")) else { assert false; return }
+        assert (toggle.x - text.x - text.w - 10.0).abs() < 0.1
+        reaches(mut w, mut s, skills_draw, card.child("on"))
+    }
+}
+
+test "general: the connection on one line, a split System swatch, a ring on every choice" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        s.claude = 1
+        let w = scene(s, general_draw)
+        let account = ui.Id.root().child("p").child("account").child("row")
+        let .Some(name) = w.rect_of(account.child("n")) else { assert false; return }
+        let .Some(go) = w.rect_of(account.child("signin")) else { assert false; return }
+        assert (name.y + name.h / 2.0 - go.y - go.h / 2.0).abs() < 1.0 && go.x > name.x + name.w
+        let themes = ui.Id.root().child("p").child("themes")
+        let sw = themes.child("system").child("sw")
+        let .Some(light) = w.rect_of(sw.child("light")) else { assert false; return }
+        let .Some(dark) = w.rect_of(sw.child("dark")) else { assert false; return }
+        assert dark.x == light.x + light.w && dark.y == light.y
+        reaches(mut w, mut s, general_draw, themes.child("system"))
+    }
+}
+
+test "settings: the version sits at the foot, under the page icons, and pages take the keyboard" {
+    provide { std.sys.SystemFs } {
+        let s = bare()
+        let w = scene(s, settings_draw)
+        let left = ui.Id.root().child("settings").child("left")
+        let .Some(column) = w.rect_of(left) else { assert false; return }
+        let .Some(version) = w.rect_of(left.child("foot").child("ver")) else { assert false; return }
+        let .Some(icon) = w.rect_of(left.child("pages").child("page-general").child("i")) else { assert false; return }
+        assert column.y + column.h - version.y - version.h < 16.0
+        assert (version.x - icon.x).abs() < 0.1
+        reaches(mut w, mut s, settings_draw, left.child("pages").child("page-skills"))
+    }
+}
+
+test "approval card: its answers are a permission card's size, and take the keyboard" {
+    let s = bare()
+    let server = contract.Server { name: "docs", link: .Stdio { command: "node", args: [], env: [] }, enabled: true, scope: .Project }
+    s.declared = [app.Declared { server, print: "p" }]
+    let w = scene(s, card_draw)
+    let actions = ui.Id.root().child("p").child("c").child("actions")
+    for key in ["no", "yes"] {
+        let .Some(r) = w.rect_of(actions.child(key)) else { assert false; return }
+        assert r.h == 32.0
+        reaches(mut w, mut s, card_draw, actions.child(key))
     }
 }

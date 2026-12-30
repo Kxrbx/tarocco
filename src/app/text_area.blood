@@ -138,7 +138,7 @@ fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, fi
                     let at = cuts[c]
                     if caret_here && at == caret && (c == 0 || cuts[c - 1] != at) {
                         if !e.compose.is_empty() {
-                            let under = v.style(ui.Style { color: .Some(t.blue), font: f })
+                            let under = v.style(ui.Style { color: .Some(t.muted_fg), font: f })
                             v.text("ime", e.compose, under)
                         }
                         let bar = filled(mut v, t.fg, 0.0)

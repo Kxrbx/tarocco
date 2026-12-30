@@ -11,7 +11,8 @@ pub struct Piece {
 priv fn hidden_char(c: u32) -> bool {
     (c < 32 && c != 10 && c != 9) || (c >= 127 && c < 160) || c == 0xAD || c == 0x061C || c == 0x180E || c == 0x200B
         || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
-        || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE007F) || (c >= 0xE0100 && c <= 0xE01EF)
+        || c == 0x17B4 || c == 0x17B5 || (c >= 0xFFF0 && c <= 0xFFFC) || (c >= 0x13430 && c <= 0x13455)
+        || (c >= 0x1BCA0 && c <= 0x1BCA3) || (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE0FFF)
 }
 
 /// Blanks and joiners that read as nothing or as a plain space. Normal in prose and emoji, so
@@ -48,6 +49,9 @@ pub fn visible(s: str) -> str { marked(s, false) }
 
 /// `visible` for what is about to run: look-alike blanks and joiners are marked too.
 pub fn visible_strict(s: str) -> str { marked(s.replace("\r\n", "\n"), true) }
+
+/// A line of a diff as it is shown; `strict` on the permission card, before anything is written.
+fn shown_as(s: str, strict: bool) -> str { if strict { visible_strict(s) } else { visible(s) } }
 
 /// A long run of blanks inside a line, as its count.
 priv fn counted(line: str) -> str {
@@ -265,7 +269,7 @@ fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: s
     let bg = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, radius: 10.0 })
     let top: f32 = if title.is_empty() { 10.0 } else { 28.0 }
     v.col(key, ui.Box { style: bg, h: .Fixed { pt: rows.len().to_f32() * MONO_LINE + top + 10.0 } }) { mut v =>
-        v.describe_label(seen)
+        v.describe_label(if title.is_empty() { seen.clone() } else { "$title\n$seen" })
         if !title.is_empty() { mark(mut v, title, 14.0, 6.0, width - 28.0, 20.0, p.muted_fg, font(11.0, ui.FACE_MEDIUM)) }
         paint_rows(mut v, p, rows, 14.0, top, adv, 12.0, .Some(tint))
         if !full.is_empty() {

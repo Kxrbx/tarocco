@@ -74,6 +74,20 @@ test "sending starts an engine once and keeps the history out of the new message
     }
 }
 
+test "one provider row is open at a time, and opening it gives its key field the keyboard" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        let asked = false
+        for a in app.apply(mut s, .ToggleFold("app:prov:openai")) { if a is .Focus(.ApiKey(p)) { asked = p == .OpenAI } }
+        assert asked
+        let _ = app.apply(mut s, .ToggleFold("app:prov:gemini"))
+        assert s.open("app:prov:gemini") && !s.open("app:prov:openai")
+        // Closing, or a slug that is no provider, asks for nothing.
+        assert app.apply(mut s, .ToggleFold("app:prov:gemini")).is_empty()
+        assert app.apply(mut s, .ToggleFold("app:prov:nobody")).is_empty()
+    }
+}
+
 test "events go to the thread of their slot, not the open one" {
     provide { std.sys.SystemFs } {
         let s = fresh()
@@ -516,4 +530,160 @@ test "a rejected Open Gateway address still shows its saved key" {
             assert listed
         }
     }
+}
+
+fn ask(mut s: app.State, request: str) {
+    let _ = app.apply_event(mut s, 0, .Ask {
+        request: request.clone(), tool_id: request.clone(), tool: "shell", input: r#"{"command":"npm test"}"#
+        reason: "", target: "", outside: false, diff: "", server: "", server_tool: "", origin: "", can_always: true
+    })
+}
+
+fn allow(mut s: app.State) -> Vec<app.Action> needs { std.sys.Fs } {
+    let key = "${s.asks[0].engine}:${s.asks[0].tool_id}:${s.asks[0].request}"
+    app.update(mut s, .B(.Answer { request: key, allow: true, always: false }))
+}
+
+test "an approval card that has just appeared or moved takes no Allow, by click or by key" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        let _ = send_text(mut s, "hello")
+        ask(mut s, "r1")
+        ask(mut s, "r2")
+        s.now_ms = 1000
+        app.arm(mut s)
+        s.now_ms = 1299
+        assert allow(mut s).is_empty()
+        assert s.asks.len() == 2
+        s.now_ms = 1300
+        app.arm(mut s)
+        assert !allow(mut s).is_empty()
+        // The next card takes the place of the answered one: a double click must not reach it.
+        app.arm(mut s)
+        s.now_ms = 1400
+        assert allow(mut s).is_empty()
+        assert s.asks.len() == 1
+        // Refusing is never held back.
+        let key = "${s.asks[0].engine}:r2:r2"
+        assert !app.update(mut s, .B(.Answer { request: key, allow: false, always: false })).is_empty()
+    }
+}
+
+test "a project server takes no approval just after its card appeared" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        app.arm(mut s)
+        s.now_ms = 5000
+        s.declared = app.demo_state().declared
+        app.arm(mut s)
+        let print = s.declared[app.unanswered(s)[0]].print.clone()
+        s.now_ms = 5100
+        assert app.update(mut s, .Ext(.Approve(print.clone()))).is_empty()
+        assert !app.approved(s, print)
+        s.now_ms = 5300
+        let _ = app.update(mut s, .Ext(.Approve(print.clone())))
+        assert app.approved(s, print)
+    }
+}
+
+test "a double click on Approve never reaches the second server" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        s.declared = app.demo_state().declared
+        let first = s.declared[0].print.clone()
+        s.declared.push(app.Declared { server: s.declared[0].server.clone(), print: "second" })
+        app.arm(mut s)
+        s.now_ms = 1000
+        let _ = app.update(mut s, .Ext(.Approve(first.clone())))
+        assert app.approved(s, first)
+        // The second card is now under the pointer; a key or a click 100 ms later is for the first.
+        s.now_ms = 1100
+        assert app.update(mut s, .Ext(.Approve("second"))).is_empty()
+        assert !app.approved(s, "second")
+        s.now_ms = 1300
+        let _ = app.update(mut s, .Ext(.Approve("second")))
+        assert app.approved(s, "second")
+        // The same place, another definition (the file was edited): it has to be read first.
+        s.declared = [app.Declared { server: s.declared[0].server.clone(), print: "before" }]
+        app.arm(mut s)
+        s.now_ms = 2000
+        s.declared = [app.Declared { server: s.declared[0].server.clone(), print: "after" }]
+        app.arm(mut s)
+        assert app.update(mut s, .Ext(.Approve("after"))).is_empty()
+    }
+}
+
+test "a slow double click, as Windows allows it, answers one permission" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        s.arm_ms = 500
+        let _ = send_text(mut s, "hello")
+        ask(mut s, "r1")
+        ask(mut s, "r2")
+        app.arm(mut s)
+        s.now_ms = 1000
+        assert !allow(mut s).is_empty()
+        s.now_ms = 1450
+        assert allow(mut s).is_empty()
+        assert s.asks.len() == 1
+        s.now_ms = 1500
+        assert !allow(mut s).is_empty()
+    }
+}
+
+/// Draws the window without one and says whether the widget that would take the keyboard is there.
+fn drawn(move s: app.State, move at: app.FocusAt) -> bool {
+    let at_id = app.focus_id(s, at)
+    let w = ui.Scene.open<app.Msg>(4096, 1200.0, 800.0)
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, app.view)
+    w.rect_of(at_id) is .Some
+}
+
+test "every keyboard move names a widget that the window draws" {
+    provide { std.sys.SystemFs } {
+        assert drawn(fresh(), .Composer)
+        let s = fresh()
+        s.popup = .Some(.Palette)
+        assert drawn(move s, .Palette)
+        let s = fresh()
+        s.popup = .Some(.Trust)
+        s.trust = "C:\\a\\alpha"
+        assert drawn(move s, .DialogCancel)
+        let s = fresh()
+        s.folds.push("rename:x")
+        assert drawn(move s, .Rename("x"))
+        let s = fresh()
+        s.popup = .Some(.Settings)
+        s.page = .Servers
+        assert drawn(move s, .Page)
+        for p in contract.http_providers() {
+            let s = fresh()
+            s.popup = .Some(.Settings)
+            s.page = .Providers
+            s.folds.push("app:prov:${contract.provider_slug(p)}")
+            assert drawn(move s, .ApiKey(p))
+        }
+    }
+}
+
+test "a request that arrives is brought into view and the window waits quietly" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        let _ = send_text(mut s, "hello")
+        assert !s.stalled()
+        s.stick = false
+        s.last_scroll = 400.0
+        ask(mut s, "r1")
+        assert s.stick && s.last_scroll == 0.0
+        assert s.stalled()
+        // A request behind the first one does not pull the view again.
+        s.stick = false
+        ask(mut s, "r2")
+        assert !s.stick
+    }
+}
+
+test "the palette stays inside the smallest window" {
+    assert app.palette_top(600.0, 14) + 63.0 + 14.0 * 32.0 <= 592.0
+    assert app.palette_top(800.0, 14) == 144.0
 }

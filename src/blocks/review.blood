@@ -2,7 +2,7 @@
 namespace blocks
 
 /// Rows `[start, end)` as one node: backgrounds, line numbers, marker and wrapped text.
-fn diff_lines<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, rows: Vec<blocks.Row>, start: u64, end: u64, width: f32) {
+fn diff_lines<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, rows: Vec<blocks.Row>, start: u64, end: u64, width: f32, strict: bool) {
     let adv = mono_advance(mut v, 12.0)
     // A preview of asked edits has no line numbers, so it keeps only the +/− column.
     let numbered = false
@@ -15,7 +15,7 @@ fn diff_lines<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, rows: Vec<blocks
     let owner: Vec<u64> = []
     let spoken = ""
     for r in start..end {
-        let line = visible(rows[r].text.replace("\t", "    "))
+        let line = shown_as(rows[r].text.replace("\t", "    "), strict)
         spoken.push(if rows[r].kind is .Add { "+ " } else if rows[r].kind is .Del { "- " } else { "  " })
         spoken.push(line)
         spoken.push("\n")
@@ -84,7 +84,7 @@ fn clip_rows(rows: Vec<blocks.Row>, take: u64, cap: u64) -> (Vec<blocks.Row>, u6
 
 /// The diff a tool made or asks to make, without review buttons, at most `cap` lines of it.
 /// Returns how many lines are not shown in full.
-fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str, width: f32, cap: u64) -> u64 {
+fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str, width: f32, cap: u64, strict: bool) -> u64 {
     let files = parse_patch(patch)
     let frame = framed(mut v, p.code_bg, p.border, 10.0)
     let hidden: u64 = 0
@@ -97,13 +97,13 @@ fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str,
                 for h in f.hunks { hidden += h.rows.len() }
                 continue
             }
-            note_row(mut v, ix, p, visible(f.path()))
+            note_row(mut v, ix, p, shown_as(f.path(), strict))
             ix += 1
             for h in f.hunks {
                 let take = std.num.min<u64>(h.rows.len(), budget)
                 if take > 0 {
                     let (part, cut) = clip_rows(h.rows, take, cap)
-                    diff_lines(mut v, ix, p, part, 0, take, width - 2.0)
+                    diff_lines(mut v, ix, p, part, 0, take, width - 2.0, strict)
                     hidden += cut
                 }
                 ix += 1
@@ -114,7 +114,7 @@ fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str,
         if files.len() == 0 {
             // Not a unified diff: show the text itself rather than nothing.
             let (head, more, _) = cap_output(patch, std.num.min<u64>(cap, 1u64 << 32), 0)
-            plain_area(mut v, "raw", p, "", if cap == std.u64.MAX { patch } else { head }, width, p.fg, false)
+            plain_area(mut v, "raw", p, "", shown_as(if cap == std.u64.MAX { patch } else { head }, strict), width, p.fg, false)
             hidden += more
         }
     }
@@ -201,7 +201,7 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
                     if !open { continue }
                 }
                 let end = std.num.min<u64>(s.end, s.start + budget)
-                diff_lines(mut v, ix, p, f.hunks[hi].rows, s.start, end, width - 4.0)
+                diff_lines(mut v, ix, p, f.hunks[hi].rows, s.start, end, width - 4.0, false)
                 budget -= end - s.start
                 ix += 1
             }

@@ -182,6 +182,13 @@ pub struct State {
     slash_ix: u64 = 0
     /// The composer text the `/` menu was closed on with Escape.
     slash_off: str = ""
+    /// Milliseconds since the window started, on a clock that never goes back.
+    now_ms: u64 = 0
+    /// Which approval cards are on screen and where, and until when their buttons stay deaf.
+    cards: str = ""
+    armed_at: u64 = 0
+    /// How long that lasts: at least `ARM_MS`, more if Windows allows a slower double-click.
+    arm_ms: u64 = app.ARM_MS
 }
 
 /// One API key field, for one HTTP provider.
@@ -267,6 +274,42 @@ pub fn State.waiting(s: app.State, thread: str) -> bool {
     for a in s.asks { if a.thread == thread { return true } }
     false
 }
+
+/// Busy only because turns wait for the user's answer: the window may look less often.
+pub fn State.stalled(s: app.State) -> bool {
+    if s.pending > 0 || s.settle > 0 || s.notice_ticks > 0 { return false }
+    for e in s.engines { if e.stale > 0 || (e.running && !s.waiting(e.thread)) { return false } }
+    true
+}
+
+/// The least time approval buttons ignore clicks and keys after the cards on screen change.
+pub const ARM_MS: u64 = 300
+
+/// Everything that can bring an approval card under the pointer or move another one there.
+fn cards_on_screen(s: app.State) -> str {
+    let cards = "${s.current}/${s.tab}/${s.page}/${s.sidebar}"
+    if s.popup is .Some(p) { cards.push("/${p}") }
+    for a in s.asks {
+        if a.thread == s.current {
+            cards.push("/${card_key(a)}")
+            break
+        }
+    }
+    for i in app.unanswered(s) { cards.push("/${s.declared[i].print}") }
+    for f in s.folds { cards.push("/$f") }
+    cards
+}
+
+/// Called after every turn: a click or Enter meant for what was there before must not approve.
+pub fn arm(mut s: app.State) {
+    let cards = cards_on_screen(s)
+    if cards != s.cards {
+        s.cards = cards
+        s.armed_at = s.now_ms + s.arm_ms
+    }
+}
+
+fn rearm(mut s: app.State, before: str) { if cards_on_screen(s) != before { app.arm(mut s) } }
 
 /// A free slot, else the idle engine used longest ago; `.None` when all four are working.
 pub fn pick_slot(s: app.State) -> Option<u64> {

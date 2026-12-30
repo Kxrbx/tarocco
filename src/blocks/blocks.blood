@@ -11,6 +11,8 @@ pub struct Ctx {
     calm: bool = false
     /// The running turn waits for the user's answer.
     waiting: bool = false
+    /// The message drawn is the last one of the thread.
+    last: bool = false
 }
 
 /// One permission request, as `contract.Event.Ask` delivers it.
@@ -52,7 +54,8 @@ priv fn open_rev(c: blocks.Ctx, id: str, seed: u64) -> u64 {
 pub fn message_rev(c: blocks.Ctx, id: str, m: contract.Message) -> u64 {
     let h: u64 = std.hash.FNV_BASIS
     h = mix(h, id)
-    h = std.hash.mix64(h ^ (if c.dark { 2 } else { 4 }) ^ (if c.streaming { 8 } else { 16 }) ^ (if m.role is .User { 32 } else { 64 }))
+    h = std.hash.mix64(h ^ (if c.dark { 2 } else { 4 }) ^ (if c.streaming { 8 } else { 16 }) ^ (if m.role is .User { 32 } else { 64 })
+        ^ (if c.waiting { 128 } else { 0 }) ^ (if c.last { 256 } else { 0 }))
     for part in m.parts {
         match part {
             .Text(t) => h = mix(h ^ 1, t)
@@ -82,10 +85,12 @@ pub fn message_text(m: contract.Message) -> str {
     text
 }
 
-priv fn copy_row(mut v: ui.View<blocks.Msg>, p: blocks.Pal, justify: ui.Justify, move text: str) {
+/// "Copy" under a message: written out under the last one, elsewhere only under the pointer or
+/// the keyboard.
+priv fn copy_row(mut v: ui.View<blocks.Msg>, p: blocks.Pal, justify: ui.Justify, last: bool, move text: str) {
     if text.is_empty() { return }
     v.row("copy", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, justify }) { mut v =>
-        button(mut v, "c", "Copy", p, .Ghost, blocks.Msg.Copy(text))
+        button(mut v, "c", "Copy", p, if last { .Ghost } else { .Quiet }, blocks.Msg.Copy(text))
     }
 }
 
@@ -108,12 +113,12 @@ pub fn message(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, m: contract.M
         match m.role {
             .User => {
                 user_bubble(mut v, p, m, width)
-                copy_row(mut v, p, .End, message_text(m))
+                copy_row(mut v, p, .End, c.last, message_text(m))
             }
             .Assistant => {
                 assistant(c, mut v, p, id, m.parts, width)
                 // A growing answer is not offered yet.
-                if !c.streaming { copy_row(mut v, p, .Start, message_text(m)) }
+                if !c.streaming { copy_row(mut v, p, .Start, c.last, message_text(m)) }
             }
         }
     }

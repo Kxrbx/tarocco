@@ -356,6 +356,34 @@ test "every block draws headless" {
     assert message_rev(c, "m", m) != 0
 }
 
+test "card: an MCP call names its server, its tool and who declared it" {
+    let a = ask_of("mcp__My_Server__go_2", "{}")
+    a.server = "My\u{3164}Server"
+    a.server_tool = "go\nYour server"
+    for (origin, words) in [("yours", "Your server · tool"), ("this project", "This project's server · tool"), ("Claude Code", "Claude Code's server · tool")] {
+        a.origin = origin.clone()
+        assert drawn_card([], a).contains("$words\nMy⟨U+3164⟩Server · go⟨U+000A⟩Your server")
+    }
+}
+
+test "card: \"always\" follows what the engine would remember" {
+    let a = ask_of("mcp__docs__go", "{}")
+    assert drawn_card([], a).contains("Always allow this tool")
+    a.can_always = false
+    let t = drawn_card([], a)
+    assert !t.contains("Always allow") && t.contains("Allow")
+}
+
+test "card: invisible characters are marked in the diff rows, closed card included" {
+    let odd = "a\u{3164}b\u{17b4}c\u{fffc}d\u{1d173}e\u{1bca0}f\u{13430}g"
+    let seen = "a⟨U+3164⟩b⟨U+17B4⟩c⟨U+FFFC⟩d⟨U+1D173⟩e⟨U+1BCA0⟩f⟨U+13430⟩g"
+    assert visible_strict(odd) == seen
+    assert drawn_card([], ask_of("write", "{\"path\":\"p\",\"content\":\"${odd}\"}")).contains("+ $seen")
+    let a = ask_of("write", "{\"path\":\"p\",\"content\":\"x\"}")
+    a.diff = "--- a/p\n+++ b/p\n@@ -1 +1 @@\n-x\n+${odd}\n"
+    assert drawn_card([], a).contains("+ $seen")
+}
+
 test "code: a character that takes two columns breaks the row sooner, none is lost" {
     let line = "ab漢字cd"
     let rows: Vec<Vec<blocks.Piece>> = []
@@ -364,4 +392,145 @@ test "code: a character that takes two columns breaks the row sooner, none is lo
     assert rows.len() == 2
     assert rows[0][0].text == "ab漢" && rows[1][0].text == "字cd"
     assert written("a\n\n\nb") == "a\n⟨2 blank lines⟩\nb" && written("a\n\nb") == "a\n\nb"
+}
+
+// `ui.Color` holds linear channels, so this is the relative luminance as it is.
+fn lum(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+test "colours: every text token reads on the surfaces it is written on" {
+    for dark in [false, true] {
+        let p = pal(dark)
+        let pairs: Vec<(ui.Color, ui.Color)> = [(p.add_text, p.add_bg), (p.del_text, p.del_bg), (p.warn_text, p.warn_bg), (p.fg, p.warn_bg), (p.primary_fg, p.primary)]
+        for surface in [p.bg, p.card, p.muted, p.field, p.code_bg] {
+            for text in [p.fg, p.muted_fg, p.accent, p.fail, p.plus, p.minus, p.warn_text] { pairs.push((text, surface)) }
+        }
+        // A button being pressed is still read.
+        pairs.push((p.muted_fg, p.hover2))
+        let low = ""
+        for i in 0..pairs.len() {
+            let (x, y) = (lum(pairs[i].0), lum(pairs[i].1))
+            let ratio = (std.num.max<f32>(x, y) + 0.05) / (std.num.min<f32>(x, y) + 0.05)
+            if ratio < 4.5 { low.push("$i:$ratio ") }
+        }
+        assert low == ""
+    }
+}
+
+struct Draw {
+    c: blocks.Ctx
+    m: contract.Message
+    ask: bool
+    diff: bool
+}
+
+fn draw_all(s: blocks.Draw, mut v: ui.View<blocks.Msg>) {
+    v.col("all", ui.Box {}) { mut v =>
+        blocks.message(s.c, mut v, "m", s.m)
+        if s.ask { blocks.permission(s.c, mut v, ask_of("write", "{\"path\":\"p\",\"content\":\"x\"}")) }
+        if s.diff { blocks.diff_review(s.c, mut v, "d", PATCH) }
+    }
+}
+
+fn drawn(s: blocks.Draw) -> ui.Scene<blocks.Msg> {
+    let w = ui.Scene.open<blocks.Msg>(4096, 1000.0, 4000.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_all)
+    w
+}
+
+fn tab(mut w: ui.Scene<blocks.Msg>, mut s: blocks.Draw) {
+    w.input_with(mut s, .Key { key: .Tab }, draw_all, |mut s: blocks.Draw, move msg: blocks.Msg, move cmds: ui.Cmds<blocks.Msg>| { cmds })
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_all)
+}
+
+fn worked() -> contract.Message {
+    contract.Message { role: .Assistant, parts: [
+        .Reasoning("r")
+        .Tool(contract.ToolCall { id: "1", name: "shell", input: "{\"command\":\"dir\"}", state: .Done, output: "a.txt", diff: "" })
+        .Text("done\n\n```sh\nls\n```")
+    ] }
+}
+
+test "buttons and rows: a ring for the keyboard, and rest, hover and press differ" {
+    let s = blocks.Draw { c: blocks.Ctx { dark: true, open: ["m/w", "m/t1", "m/r0"], streaming: false }, m: worked(), ask: true, diff: true }
+    let w = drawn(s)
+    let seen: Vec<ui.Id> = []
+    for _ in 0..60 {
+        tab(mut w, mut s)
+        let id = w.focused()
+        if seen.contains(id) { break }
+        seen.push(id)
+        let .Some(ix) = w.slab.shown.find(id) else { assert false; continue }
+        let st = w.slab.shown.style[ix]
+        assert st.focus_for == id && w.slab.shown.focus_anchor != ui.NO_NODE
+        let (.Some(over), .Some(down)) = (st.hover_bg, st.pressed_bg) else { assert false; continue }
+        assert over != down
+    }
+    // The chip, reasoning, the tool row and its fold, both copies, the card, the diff's buttons.
+    assert seen.len() >= 12
+}
+
+test "copy: written out under the last message only; elsewhere kept for pointer and keyboard" {
+    for last in [true, false] {
+        let c = blocks.Ctx { dark: false, open: [], streaming: false, last }
+        let s = blocks.Draw { c, m: contract.Message { role: .Assistant, parts: [.Text("a")] }, ask: false, diff: false }
+        let w = drawn(s)
+        tab(mut w, mut s)
+        let .Some(ix) = w.slab.shown.find(w.focused()) else { assert false; continue }
+        let st = w.slab.shown.style[ix]
+        let (.Some(rest), .Some(over), .Some(held)) = (st.color, st.hover_color, st.pressed_color) else { assert false; continue }
+        assert (rest.a > 0.0) == last && over.a > 0.0 && held.a > 0.0
+    }
+}
+
+fn breathing(w: ui.Scene<blocks.Msg>) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.slab.v.decl.drift.len() { if w.slab.v.decl.drift[i] != .Still { n += 1 } }
+    n
+}
+
+test "loader: breathes while working, still for less motion, gone while the user is asked" {
+    let m = contract.Message { role: .Assistant, parts: [] }
+    for (calm, waiting, moving) in [(false, false, 9u64), (true, false, 0u64), (false, true, 0u64)] {
+        let s = blocks.Draw { c: blocks.Ctx { dark: false, open: [], streaming: true, calm, waiting }, m: m.clone(), ask: false, diff: false }
+        let w = drawn(s)
+        assert breathing(w) == moving
+        let said = std.text.from_utf8_slice(w.a11y.curr.name_bytes()) ?? ""
+        assert said.contains("Thinking…") == !waiting
+    }
+}
+
+fn arriving(w: ui.Scene<blocks.Msg>) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.slab.shown.style.len() {
+        assert !w.slab.shown.style[i].fade_exit
+        if w.slab.shown.style[i].fade_enter { n += 1 }
+    }
+    n
+}
+
+test "folds: what opens fades in, and closes at once" {
+    // Closed, nothing under the chip is drawn.
+    assert fn_open([]) == 0
+    // The work and its tool row; then also what the reasoning and the tool hold.
+    assert fn_open(["m/w"]) == 2
+    assert fn_open(["m/w", "m/r0", "m/t1"]) == 4
+}
+
+fn fn_open(open: Vec<str>) -> u64 {
+    let s = blocks.Draw { c: blocks.Ctx { dark: false, open: open.clone(), streaming: false }, m: worked(), ask: false, diff: false }
+    let w = drawn(s)
+    arriving(w)
+}
+
+test "turn: 8 points between the work chip and the answer" {
+    let s = blocks.Draw { c: blocks.Ctx { dark: false, open: [], streaming: false }, m: worked(), ask: false, diff: false }
+    let w = drawn(s)
+    let message = ui.Id.root().child("all").child("m")
+    let .Some(chip) = w.rect_of(message.child("sum").index(0)) else { assert false; return }
+    let .Some(answer) = w.rect_of(message.index(4)) else { assert false; return }
+    // The answer's column has 2 points of its own above its first line.
+    assert (answer.y + 2.0 - chip.y - chip.h - 8.0).abs() < 0.1
 }

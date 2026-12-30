@@ -1,4 +1,4 @@
-/* The three Win32 things the app needs that pkg/ui does not expose. */
+/* The few Win32 things the app needs that pkg/ui does not expose. */
 #define COBJMACROS
 #include <windows.h>
 #include <shobjidl.h>
@@ -37,6 +37,15 @@ int32_t app_system_dark(void) {
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size);
     return light == 0;
 }
+
+/* 1 when the user turned Windows' animation effects off. */
+int32_t app_reduce_motion(void) {
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    return animate == FALSE;
+}
+
+int32_t app_double_click_ms(void) { return (int32_t)GetDoubleClickTime(); }
 
 /* The caller has already checked the scheme; checked again here because ShellExecute runs anything. */
 void app_open_url(const uint8_t *url, size_t n) {

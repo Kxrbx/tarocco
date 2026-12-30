@@ -4,6 +4,8 @@ namespace app
 extern service Native {
     fn pick_folder(mut out: [u8]) -> u64 = "app_pick_folder"
     fn system_dark() -> i32 = "app_system_dark"
+    fn reduce_motion() -> i32 = "app_reduce_motion"
+    fn double_click_ms() -> i32 = "app_double_click_ms"
     fn open_url(url: [u8]) = "app_open_url"
 }
 
@@ -201,14 +203,7 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
                 let ok = s.demo || tools.save_key(provider, key)
                 s.saved = if !ok { "!$name" } else if removed { "-$name" } else { name.clone() }
             }
-            .Focus(at) => cmds.focus(match at {
-                .Composer => app.composer_id()
-                .Palette => app.panel_id().child("head").child("q")
-                .ApiKey(provider) => app.panel_id().child("right").child("scroll").child("sections").child("card-${contract.provider_slug(provider)}").child("key-${contract.provider_slug(provider)}-box").child("key-${contract.provider_slug(provider)}")
-                .DialogCancel => app.panel_id().child("actions").child("cancel")
-                .Rename(id) => app.rename_id(id)
-                .Page => app.panel_id().child("left").child("pages").child("page-${app.page_key(s.page)}")
-            })
+            .Focus(at) => cmds.focus(app.focus_id(s, at))
         }
     }
 }
@@ -243,13 +238,26 @@ fn shell(s: app.State, mut sh: ui.app.Shell<ui.app.Main, app.Msg>) {
     sh.window_with(ui.app.MAIN, "Tarocco", spec)
     // The window wakes by itself only while something can arrive.
     if !s.booted { sh.every("boot", std.time.millis(10), .Boot) }
-    if s.busy() { sh.every("poll", std.time.millis(30), .Tick) }
+    // Two names, so that the period really changes. A turn waiting for the user needs no 30 ms.
+    if s.busy() { if s.stalled() { sh.every("wait", std.time.millis(250), .Tick) } else { sh.every("poll", std.time.millis(30), .Tick) } }
     if s.settings.theme == "system" { sh.every("theme", std.time.millis(2000), .ThemePoll) }
+}
+
+/// The I-beam over what takes text, the hand over what takes a click: `pkg/ui` shows neither.
+fn point(s: app.State, mut sh: ui.Window, over: ui.Id, focused: ui.Id) needs { ui.WindowHost } {
+    let side = ui.key("app").child("main").child("side").child("search")
+    let typing = over == focused && (s.focus is .Some(.Composer) || s.focus is .Some(.ApiKey(_)) || s.focus is .Some(.Vars) || s.focus is .Some(.Config))
+    let text = typing || over == app.composer_id() || over == side || over == app.panel_id().child("head").child("q")
+    // The veil closes a dialog on click, but it and the panel are not buttons to point at.
+    let plain = over.is_none() || over == ui.key("app").child("veil") || over == app.panel_id()
+    let _ = sh.set_cursor(if text { .Text } else if plain { .Default } else { .Pointer })
 }
 
 /// What `pkg/ui` only lets us do between two turns: the clipboard and following the stream.
 fn after_turn(mut s: app.State, mut sh: ui.Window, mut scene: ui.Scene<app.Msg>) -> bool needs { ui.WindowHost } {
     let redraw = false
+    scene.prefer(if s.calm { .Reduced } else { .Full })
+    point(s, mut sh, scene.hovered(), scene.focused())
     if s.clip_out is .Some(text) {
         let _ = sh.clipboard_write(text)
         s.clip_out = .None
@@ -264,7 +272,7 @@ fn after_turn(mut s: app.State, mut sh: ui.Window, mut scene: ui.Scene<app.Msg>)
     let id = app.thread_id()
     if scene.rect_of(id) is .Some(view) && scene.rect_of(app.thread_end_id()) is .Some(end) {
         let y = scene.scroll_of(id)
-        let below = end.y + end.h + 40.0 - (view.y + view.h)
+        let below = end.y + end.h + 16.0 - (view.y + view.h)
         s.stick = app.follows(s.stick, y, s.last_scroll, below)
         if s.stick && below > 1.0 {
             let _ = scene.eph.scroll_by(id, below, y + below, scene.now_ns)
@@ -347,20 +355,25 @@ fn window(mut s: app.State, jobs: [std.sync.Channel<contract.Job>], commands: [s
     defer r.close()
     let opened = false
     let fonts = false
+    let clock = std.time.Timer.start()
     while r.next(
         mut s,
         { st, sh => shell(st, mut sh) },
         { _, st, v => app.view(st, mut v) },
         { mut st, move msg, mut cmds =>
             st.now = std.time.wall_ns() / 1_000_000_000
+            st.now_ms = clock.elapsed_ms()
             let actions: Vec<app.Action> = match msg {
                 .Tick => drain(mut st, events, reps)
                 .ThemePoll => {
                     st.system_dark = app.Native.system_dark() != 0
+                    st.calm = app.Native.reduce_motion() != 0
                     []
                 }
                 .Boot => {
                     st.booted = true
+                    st.calm = app.Native.reduce_motion() != 0
+                    st.arm_ms = std.num.max<u64>(app.ARM_MS, app.Native.double_click_ms().to_u64())
                     // One worker does these in turn: what needs no network goes first.
                     let first: Vec<app.Action> = [.Focus(.Composer), .Extras(app.here(st))]
                     if st.thread(st.current) is .Some(i) { first.push(.Diff(st.threads[i].cwd.clone())) }
@@ -370,6 +383,7 @@ fn window(mut s: app.State, jobs: [std.sync.Channel<contract.Job>], commands: [s
                 }
                 _ => app.handle(mut st, move msg)
             }
+            app.arm(mut st)
             perform(mut st, move actions, jobs, commands, reqs, mut cmds)
         },
     ) {

@@ -172,10 +172,14 @@ fn toggle(mut s: app.State, id: str) {
             return
         }
     }
-    // Only one menu of the sidebar is open at a time.
-    if id.starts_with("row:") || id.starts_with("rename:") {
+    // Only one menu of the sidebar, and one provider of Settings, is open at a time.
+    let provider = id.starts_with("app:prov:")
+    if provider || id.starts_with("row:") || id.starts_with("rename:") {
         let all = std.mem.replace(mut s.folds, [])
-        for f in move all { if !f.starts_with("row:") && !f.starts_with("rename:") { s.folds.push(move f) } }
+        for f in move all {
+            let same = if provider { f.starts_with("app:prov:") } else { f.starts_with("row:") || f.starts_with("rename:") }
+            if !same { s.folds.push(move f) }
+        }
     }
     s.folds.push(id.clone())
 }
@@ -309,6 +313,12 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
                 if id == "app:new" { s.sidebar = true }
                 toggle(mut s, id)
                 if id.starts_with("rename:") && s.open(id) { out.push(.Focus(.Rename(id["rename:".len..].clone()))) }
+                // An opened provider takes the keyboard in its key field; an id naming no provider with a key, nothing.
+                if s.open(id) {
+                    for p in contract.http_providers() {
+                        if id == "app:prov:${contract.provider_slug(p)}" { out.push(.Focus(.ApiKey(p))) }
+                    }
+                }
             }
         }
         .Answer { request, allow, always } => {
@@ -395,6 +405,12 @@ pub fn handle(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
 /// Every message but the timers.
 pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { std.sys.Fs } {
     let out: Vec<app.Action> = []
+    // A card that has just appeared, moved or replaced another takes no approval yet. Checked here,
+    // on the message, so a click, Enter and Space are all covered.
+    if s.now_ms < s.armed_at && (msg is .B(.Answer { allow: true, .. }) || msg is .Ext(.Approve(_))) { return out }
+    // What this message changes counts from now, before the next one is read.
+    let before = cards_on_screen(s)
+    defer rearm(mut s, before)
     match move msg {
         .B(m) => return app.apply(mut s, m.clone())
         .Ext(e) => return app.extension(mut s, move e)

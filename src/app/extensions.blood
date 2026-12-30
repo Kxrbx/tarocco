@@ -106,14 +106,26 @@ pub fn mask(value: str) -> str {
     out.trim()
 }
 
-/// The command line or the address of a server.
+/// The command line or the address of a server. A quote or a line break inside a word would blur
+/// where words end: then each argument gets its own numbered line, and its further lines are indented.
 pub fn target_of(server: contract.Server) -> str {
     match server.link {
         .Stdio { command, args, env: _ } => {
-            let out = quoted(command)
-            for a in args {
-                out.push(" ")
-                out.push(quoted(a))
+            let blurred = blurs(command)
+            for a in args { if blurs(a) { blurred = true } }
+            if !blurred {
+                let out = quoted(command)
+                for a in args {
+                    out.push(" ")
+                    out.push(quoted(a))
+                }
+                return out
+            }
+            let out = indented(command)
+            for i in 0..args.len() {
+                let n = i + 1
+                let word = if args[i].is_empty() { "⟨empty⟩" } else { indented(args[i]) }
+                out.push("\n$n. $word")
             }
             out
         }
@@ -121,8 +133,12 @@ pub fn target_of(server: contract.Server) -> str {
     }
 }
 
+fn blurs(word: str) -> bool { word.contains("\"") || word.contains("\n") }
+
+fn indented(word: str) -> str { word.replace("\n", "\n   ") }
+
 fn quoted(word: str) -> str {
-    let spaced = word.is_empty() || word.contains(" ") || word.contains("\t") || word.contains("\n")
+    let spaced = word.is_empty() || word.contains(" ") || word.contains("\t")
     if spaced { "\"$word\"" } else { word.clone() }
 }
 
@@ -229,7 +245,7 @@ pub fn equipped(s: app.State, move job: contract.Job, found: Vec<contract.Skill>
     for d in declared {
         if app.approved(s, d.print) && d.server.enabled && server_at(s, d.server.name) is .None { list.push(d.server.clone()) }
     }
-    contract.Job { servers: move list, skills: app.job_skills(s, found), ..job }
+    contract.Job { servers: move list, skills: app.job_skills(s, found), skills_off: s.settings.skills_off.clone(), ..job }
 }
 
 // ---- Skills and the `/` menu ---------------------------------------------------------------
