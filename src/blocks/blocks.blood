@@ -1,4 +1,4 @@
-/// Public drawing API of `blocks`. Signatures are frozen.
+/// Public drawing API of `blocks`.
 namespace blocks
 
 pub struct Ctx {

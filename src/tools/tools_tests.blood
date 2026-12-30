@@ -421,15 +421,14 @@ test "settings, threads and corrupt files" {
         provide { std.sys.Env.Fixed(fake_env(root)?) } {
             let dir = "$root\\appdata\\BloodAgent"
             let fresh = load_settings()
-            assert fresh.provider == .Claude && fresh.mode == .Manual && fresh.gateway_url == "https://apis.opengateway.ai/v1"
+            assert fresh.provider == .Claude && fresh.gateway_url == "https://apis.opengateway.ai/v1"
             assert load_threads().len() == 0
 
             fresh.provider = .OpenCodeGo
-            fresh.mode = .Plan
             fresh.projects.push("C:\\x é")
             assert save_settings(fresh)
             let back = load_settings()
-            assert back.provider == .OpenCodeGo && back.mode == .Plan && back.projects[0] == "C:\\x é"
+            assert back.provider == .OpenCodeGo && back.projects[0] == "C:\\x é"
 
             assert save_thread(sample_thread())
             let threads = load_threads()
@@ -536,9 +535,9 @@ test "MCP servers are saved encrypted; the new settings lists survive, old files
             assert !std.text.from_utf8_lossy(std.sys.Fs.read("$dir\\servers.bin")?.view_of()).contains("made-up-token")
             assert save_servers("") && !exists("$dir\\servers.bin") && load_servers() == ""
 
-            put("$dir\\settings.json", "{\"model\":\"m\",\"trusted\":[\"C:\\\\p\"]}")?
+            put("$dir\\settings.json", "{\"model\":\"m\",\"mode\":\"plan\",\"trusted\":[\"C:\\\\p\"]}")?
             let s = load_settings()
-            assert s.trusted.len() == 1 && s.approved_servers.is_empty() && s.skills_off.is_empty()
+            assert s.model == "m" && s.trusted.len() == 1 && s.approved_servers.is_empty() && s.skills_off.is_empty()
             s.approved_servers.push("abc123")
             s.skills_off.push("review")
             assert save_settings(s)

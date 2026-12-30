@@ -1,4 +1,4 @@
-/// Types shared by every module. Only the orchestrator edits this file.
+/// Types shared by every module.
 namespace contract
 
 @derive(Copy, Eq, Show)
@@ -49,15 +49,7 @@ pub fn provider_slug(p: contract.Provider) -> str {
 
 /// Unknown names read as Claude, the sign-in based provider.
 pub fn provider_from_slug(s: str) -> contract.Provider {
-    if s == "opencode_go" { return .OpenCodeGo }
-    if s == "open_gateway" { return .OpenGateway }
-    if s == "openai" { return .OpenAI }
-    if s == "gemini" { return .Gemini }
-    if s == "xai" { return .XAI }
-    if s == "deepseek" { return .DeepSeek }
-    if s == "mistral" { return .Mistral }
-    if s == "groq" { return .Groq }
-    if s == "openrouter" { return .OpenRouter }
+    for p in contract.providers() { if contract.provider_slug(p) == s { return p } }
     .Claude
 }
 
@@ -242,7 +234,7 @@ pub enum Event {
         diff: str
     }
     AskCancelled(str)
-    Usage { input: u64, output: u64, cost_usd: f64 }
+    Usage { input: u64, output: u64 }
     /// The engine changed the permission mode itself; the picker must follow.
     ModeChanged(contract.Mode)
     SignedOut(contract.Provider)

@@ -17,7 +17,6 @@ struct Reply {
     finish: str
     input: u64
     output: u64
-    cost: f64
     used: bool
     done: bool
     /// "" or an English error text.
@@ -25,7 +24,7 @@ struct Reply {
 }
 
 fn reply_new() -> llm.Reply {
-    llm.Reply { text: "", reasoning: "", calls: [], finish: "", input: 0, output: 0, cost: 0.0, used: false, done: false, error: "" }
+    llm.Reply { text: "", reasoning: "", calls: [], finish: "", input: 0, output: 0, used: false, done: false, error: "" }
 }
 
 /// A JSON string literal.
@@ -171,7 +170,6 @@ fn reply_apply(mut r: llm.Reply, data: str, mut out: Vec<contract.Event>) fails 
         r.used = true
         r.input = u.u64_or("prompt_tokens", 0)?
         r.output = u.u64_or("completion_tokens", 0)?
-        r.cost = u.f64_or("cost", 0.0)?
     }
     if !(root.opt_field("choices")? is .Some(_)) { return }
     let choices = root.field("choices")?

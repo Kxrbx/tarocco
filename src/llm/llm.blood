@@ -54,9 +54,6 @@ fn engine_with(job: contract.Job, move hub: servers.Hub) -> llm.Engine {
     }
 }
 
-fn engine_new(job: contract.Job) -> llm.Engine {
-    engine_with(job, servers.empty())
-}
 fn engine_take(mut e: llm.Engine, move command: contract.Command) {
     match move command {
         .Send(text) => {
@@ -523,7 +520,7 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
         let skill_text = skills.prompt(e.skills.clone())
         let body = request_body(e.model, system_prompt(e.cwd, e.mode, spec, skill_text), e.wire, spec)
         let reply = exchange(mut e, cmds, events, body)
-        if reply.used { emit(events, .Usage { input: reply.input, output: reply.output, cost_usd: reply.cost }) }
+        if reply.used { emit(events, .Usage { input: reply.input, output: reply.output }) }
         if e.stop || !reply.error.is_empty() {
             // Keep what was shown; calls of an unfinished answer are dropped, never run.
             if !reply.text.is_empty() { e.wire.push(assistant_message(reply.text, "", [])) }

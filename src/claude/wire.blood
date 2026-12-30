@@ -32,10 +32,6 @@ pub struct State {
     why: str
     interrupted: bool
     signed_out: bool
-    /// The CLI's running cost total, to report each turn's own share.
-    cost: f64
-    /// Resumed, and no total seen yet to measure from.
-    unpriced: bool
     /// `set_permission_mode` requests not answered yet.
     mode_pending: u64
     /// Lines for the CLI's stdin, events for the window.
@@ -62,7 +58,7 @@ pub struct State {
 pub fn new_state(cwd: str, session: str, model: str, mode: contract.Mode) -> claude.State {
     claude.State {
         cwd: cwd.clone(), session: session.clone(), model: model.clone(), mode, quit: false, busy: false, queued: [],
-        ready: false, drop: false, why: "", interrupted: false, signed_out: false, cost: 0.0, unpriced: false, mode_pending: 0, out: [], emit: [],
+        ready: false, drop: false, why: "", interrupted: false, signed_out: false, mode_pending: 0, out: [], emit: [],
         asks: Map.new<str, claude.Pending>(), tools: Map.new<str, claude.Running>(), streamed: Set.new<str>(), message: "", requests: 0,
         always: Set.new<str>(), servers: [], skills: [], secrets: [], read_only: Set.new<str>(), reported: Map.new<str, str>(),
     }
@@ -75,8 +71,6 @@ pub fn reset(mut st: claude.State) {
     st.why = ""
     st.interrupted = false
     st.signed_out = false
-    st.cost = 0.0
-    st.unpriced = !st.session.is_empty()
     st.mode_pending = 0
     st.out = ["{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}"]
     st.asks = Map.new<str, claude.Pending>()
@@ -616,16 +610,7 @@ fn on_result(mut st: claude.State, root: std.json.Cursor) {
     let _ = try {
         let usage = root.field("usage")?
         let input = usage.u64_or("input_tokens", 0)? + usage.u64_or("cache_creation_input_tokens", 0)? + usage.u64_or("cache_read_input_tokens", 0)?
-        // `usage` covers this turn; `total_cost_usd` is a running total.
-        let total = root.f64_or("total_cost_usd", 0.0)?
-        // shortcut: right after `--resume` the total also holds the session's earlier spend, so this
-        // turn's share would be overstated: 0.0 is sent. Save the total with the thread to fix it.
-        let cost = if st.unpriced || total <= 0.0 { 0.0 } else if total >= st.cost { total - st.cost } else { total }
-        if total > 0.0 {
-            st.cost = total
-            st.unpriced = false
-        }
-        st.emit.push(.Usage { input, output: usage.u64_or("output_tokens", 0)?, cost_usd: cost })
+        st.emit.push(.Usage { input, output: usage.u64_or("output_tokens", 0)? })
     }
     if !failed || st.interrupted {
         drop_asks(mut st)

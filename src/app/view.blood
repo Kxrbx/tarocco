@@ -621,7 +621,7 @@ fn models_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
                 let any = false
                 for m in list { if m.provider == p { any = true } }
                 if !any { continue }
-                let name = app.provider_name(p)
+                let name = contract.provider_label(p)
                 section(t, mut v, "s-$name", name)
                 for m in list {
                     if m.provider != p { continue }
@@ -930,7 +930,7 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
     let menu = p == .Models || p == .Modes
     // Menus sit just above the composer; dialogs are centred under a veil.
     let left = side + std.num.max<f32>(16.0, (content - COLUMN) / 2.0) + 8.0
-    let lines = app.wrap(s.composer.text, std.num.min<f32>(COLUMN, content - 32.0) - 40.0, { piece => v.measure_text(piece, font(15.0, ui.FACE_REGULAR)) }).len()
+    let lines = if menu { app.wrap(s.composer.text, std.num.min<f32>(COLUMN, content - 32.0) - 40.0, { piece => v.measure_text(piece, font(15.0, ui.FACE_REGULAR)) }).len() } else { 0 }
     let above = 72.0 + std.num.max<f32>(40.0, std.num.min<u64>(lines, 8).to_f32() * LINE + 8.0)
     let width: f32 = if menu { if p == .Models { 300.0 } else { 320.0 } } else if p == .Settings { std.num.min<f32>(680.0, std.num.max<f32>(540.0, vp.w - 32.0)) } else if p == .Palette { 580.0 } else { 440.0 }
     let veil = v.style(ui.Style { overlay: true, bg: .Some(if menu { ui.Color.from_rgb(0x000000, 0.0) } else { ui.Color.from_rgb(0x000000, 0.35) }) })

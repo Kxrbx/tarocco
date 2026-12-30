@@ -23,7 +23,6 @@ pub struct Thread {
 pub struct Settings {
     provider: contract.Provider
     model: str
-    mode: contract.Mode
     /// "system", "light" or "dark".
     theme: str
     gateway_url: str
@@ -56,12 +55,8 @@ priv fn store_dir() -> Option<str> needs { std.sys.Env } {
 priv const DEFAULT_GATEWAY: str = "https://apis.opengateway.ai/v1"
 
 priv fn defaults() -> tools.Settings {
-    Settings { provider: .Claude, model: "sonnet", mode: .Manual, theme: "system", gateway_url: DEFAULT_GATEWAY, projects: [], trusted: [] }
+    Settings { provider: .Claude, model: "sonnet", theme: "system", gateway_url: DEFAULT_GATEWAY, projects: [], trusted: [] }
 }
-
-priv fn provider_name(p: contract.Provider) -> str { contract.provider_slug(p) }
-
-priv fn provider_from(s: str) -> contract.Provider { contract.provider_from_slug(s) }
 
 priv fn mode_name(m: contract.Mode) -> str {
     match m {
@@ -80,7 +75,6 @@ priv fn mode_from(s: str) -> contract.Mode {
 priv struct SettingsFile {
     provider: str = "claude"
     model: str = "sonnet"
-    mode: str = "manual"
     theme: str = "system"
     gateway_url: str = ""
     projects: Vec<str> = []
@@ -184,9 +178,8 @@ pub fn load_settings() -> tools.Settings needs { std.sys.Fs, std.sys.Env } {
     // Damaged: every project server asks again.
     let more: ExtensionFile = try { std.json.decode(text)? } catch { _ => ExtensionFile {} }
     Settings {
-        provider: provider_from(file.provider)
+        provider: contract.provider_from_slug(file.provider)
         model: file.model.clone()
-        mode: mode_from(file.mode)
         theme: if file.theme == "light" || file.theme == "dark" { file.theme.clone() } else { "system" }
         gateway_url: if file.gateway_url == "" { DEFAULT_GATEWAY } else { file.gateway_url.clone() }
         projects: file.projects.clone()
@@ -199,9 +192,8 @@ pub fn load_settings() -> tools.Settings needs { std.sys.Fs, std.sys.Env } {
 pub fn save_settings(s: tools.Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
     let dir = store_dir() ?? return false
     let file = SettingsFile {
-        provider: provider_name(s.provider)
+        provider: contract.provider_slug(s.provider)
         model: s.model.clone()
-        mode: mode_name(s.mode)
         theme: s.theme.clone()
         gateway_url: s.gateway_url.clone()
         projects: s.projects.clone()
@@ -265,7 +257,7 @@ priv fn thread_of(f: ThreadFile, mode: contract.Mode) -> tools.Thread {
         id: f.id.clone()
         title: f.title.clone()
         cwd: f.cwd.clone()
-        provider: provider_from(f.provider)
+        provider: contract.provider_from_slug(f.provider)
         model: f.model.clone()
         session: f.session.clone()
         archived: f.archived
@@ -327,7 +319,7 @@ pub fn save_thread(t: tools.Thread) -> bool needs { std.sys.Fs, std.sys.Env } {
         id: t.id.clone()
         title: t.title.clone()
         cwd: t.cwd.clone()
-        provider: provider_name(t.provider)
+        provider: contract.provider_slug(t.provider)
         model: t.model.clone()
         session: t.session.clone()
         archived: t.archived
@@ -372,12 +364,12 @@ priv fn seal(name: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env, tool
 
 /// Keys are never written in clear.
 pub fn load_key(p: contract.Provider) -> str needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
-    unseal("key-${provider_name(p)}.bin")
+    unseal("key-${contract.provider_slug(p)}.bin")
 }
 
 /// An empty key removes the saved one.
 pub fn save_key(p: contract.Provider, key: str) -> bool needs { std.sys.Fs, std.sys.Env, tools.Dpapi } {
-    seal("key-${provider_name(p)}.bin", key)
+    seal("key-${contract.provider_slug(p)}.bin", key)
 }
 
 /// The user's MCP servers as one JSON text, "" when none. Encrypted like the keys: it holds the

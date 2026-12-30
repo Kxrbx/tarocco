@@ -12,14 +12,6 @@ fn folder(path: str) -> str {
     path[0..if end > 0 { end - 1 } else { 0 }].clone()
 }
 
-/// True when `path` is `base` or lies inside it.
-fn inside(path: str, base: str) -> bool {
-    let p = folded(path)
-    let f = folded(base)
-    while f.ends_with("\\") { f = f[0..f.len() - 1].clone() }
-    !f.is_empty() && (p == f || p.starts_with("$f\\"))
-}
-
 fn real(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.resolve(path)? } catch { _ => path.clone() }
 }
@@ -28,21 +20,14 @@ fn real(path: str) -> str needs { std.sys.Fs } {
 /// that contains the whole home folder still allows the user's own install.
 pub fn allowed_dir(dir: str, project: str, here: str, home: str) -> bool {
     // A `PATH` entry may end with a separator.
-    if inside(dir, here) && inside(here, dir) { return false }
-    project.is_empty() || !inside(dir, project) || (!home.is_empty() && inside(home, project))
-}
-
-/// The value of `name` in "NAME=value" lines, ignoring case, or "".
-pub fn env_get(env: Vec<str>, name: str) -> str {
-    let want = "${std.text.lower(name)}="
-    for e in env { if std.text.lower(e).starts_with(want) { return e[want.len()..e.len()].clone() } }
-    ""
+    if servers.inside(dir, here) && servers.inside(here, dir) { return false }
+    project.is_empty() || !servers.inside(dir, project) || (!home.is_empty() && servers.inside(home, project))
 }
 
 /// The official `claude.exe`: `PATH`, then `%USERPROFILE%\.local\bin`. Never a `.cmd` or `.bat`.
 pub fn locate(env: Vec<str>, project: str) -> Option<str> needs { std.sys.Fs } {
-    let home = claude.env_get(env, "USERPROFILE")
-    let dirs = std.path.split_paths_in(std.path.PathFlavor.Windows, claude.env_get(env, "PATH"))
+    let home = servers.env_get(env, "USERPROFILE")
+    let dirs = std.path.split_paths_in(std.path.PathFlavor.Windows, servers.env_get(env, "PATH"))
     if !home.is_empty() { dirs.push("$home\\.local\\bin") }
     let here = real(".")
     let root = if project.is_empty() { "" } else { real(project) }
@@ -61,37 +46,14 @@ pub fn locate(env: Vec<str>, project: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-/// This process's environment as "NAME=value", without `CLAUDECODE`. `std.sys.Env` cannot be used
-/// from the engine's thread, so `cmd` prints it (`/u`: in UTF-16).
+/// This process's environment as "NAME=value", without `CLAUDECODE`.
 pub fn child_env() -> Vec<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("cmd.exe")
-    for a in ["/u", "/d", "/c", "set"] { std.sys.arg(mut cmd, a) }
-    let text = try {
-        let out = std.sys.run_bytes(cmd, 1_000_000)?
-        let units: Vec<u16> = []
-        let i: u64 = 0
-        while i + 1 < out.stdout.len() {
-            units.push(out.stdout[i].to_u16() | (out.stdout[i + 1].to_u16() << 8))
-            i += 2
-        }
-        std.sys.utf16_to_utf8(units)?
-    } catch { _ => "" }
-    claude.env_lines(text)
+    claude.without_claudecode(servers.read_environment())
 }
 
-pub fn env_lines(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for line in text.lines() {
-        // A line with no `=` is the rest of a value that holds a line break.
-        if !line.contains("=") && !out.is_empty() {
-            let last = out.len() - 1
-            out[last] = "${out[last]}\n$line"
-        } else if !line.is_empty() {
-            out.push(line.clone())
-        }
-    }
+pub fn without_claudecode(env: Vec<str>) -> Vec<str> {
     let kept: Vec<str> = []
-    for e in out { if !std.text.lower(e).starts_with("claudecode=") { kept.push(e.clone()) } }
+    for e in env { if !std.text.lower(e).starts_with("claudecode=") { kept.push(e.clone()) } }
     kept
 }
 

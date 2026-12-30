@@ -40,7 +40,7 @@ pub fn demo_state() -> app.State {
     let meteo = "C:\\Projects\\weather-app"
     let site = "C:\\Projects\\showcase-site"
     let settings = tools.Settings {
-        provider: .Claude, model: "sonnet", mode: .Manual, theme: "system"
+        provider: .Claude, model: "sonnet", theme: "system"
         gateway_url: "https://apis.opengateway.ai/v1", projects: [meteo.clone(), site.clone()], trusted: [meteo.clone()]
     }
     let s = app.State.new(settings)
@@ -153,11 +153,9 @@ pub fn demo_engine(job: contract.Job, cmds: std.sync.Channel<contract.Command>, 
             let _ = events.send(.ToolEnd { id: "d1", ok, output: if ok { "12 tests passed" } else { "Denied" }, diff: "" })
         }
         let _ = events.send(.Reasoning("Preparing a sample answer."))
-        let stopped = false
         for word in "Here is a sample answer, shown word by word to check that the thread follows along. ".repeat(6).split(" ") {
             if interrupted(cmds) is .Some(quit) {
                 if quit { return }
-                stopped = true
                 break
             }
             try { std.tasks.sleep(std.time.millis(25))? } catch { _ => {} }
@@ -165,8 +163,7 @@ pub fn demo_engine(job: contract.Job, cmds: std.sync.Channel<contract.Command>, 
             chunk.push(" ")
             let _ = events.send(.Text(chunk))
         }
-        let _ = events.send(.Usage { input: 19240, output: 412, cost_usd: 0.0 })
+        let _ = events.send(.Usage { input: 19240, output: 412 })
         let _ = events.send(.TurnEnd { error: "" })
-        let _ = stopped
     }
 }

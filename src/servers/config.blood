@@ -191,7 +191,7 @@ pub fn variables(server: contract.Server) -> Vec<str> {
 }
 
 /// The value of `name` in "NAME=value" lines, ignoring case, or "".
-priv fn env_get(env: Vec<str>, name: str) -> str {
+pub fn env_get(env: Vec<str>, name: str) -> str {
     let want = "${std.text.lower(name)}="
     for e in env { if std.text.lower(e).starts_with(want) { return e[want.len()..e.len()].clone() } }
     ""

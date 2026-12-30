@@ -183,7 +183,6 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
             }
             previous_end = h_start + f.hunks[hi].a_count
             v.row_ix(ix, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 16.0, right: 8.0 } }) { mut v =>
-                let _h = f.hunks[hi].a_start
                 let range = "@@ −${f.hunks[hi].a_start},${f.hunks[hi].a_count} +${f.hunks[hi].b_start},${f.hunks[hi].b_count} @@"
                 say(mut v, "r", range, p.muted_fg, 11.0, ui.FACE_MONO)
                 v.spacer("s", .Fill, .Fixed { pt: 1.0 })

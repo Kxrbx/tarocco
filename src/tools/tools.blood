@@ -1,4 +1,4 @@
-/// Local tools for the HTTP providers, plus git and saved data. Signatures are frozen.
+/// Local tools for the HTTP providers, plus git and saved data.
 namespace tools
 
 @derive(Copy, Eq, Show)

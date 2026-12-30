@@ -35,7 +35,7 @@ priv fn request_headers(conn: servers.Conn, method: str, name: str, extra: Vec<(
 
 /// Sends `message` and waits for the response to `id`; `id` 0 is a notification.
 priv fn web_exchange(mut conn: servers.Conn, id: u64, method: str, name: str, extra: Vec<(str, str)>, message: str, ms: u64, bytes_max: u64, stopped: () -> bool) -> servers.Reply needs { net.Http, std.sys.Clock } {
-    let .Some(url) = conn.url else { return .Lost("Adresse illisible.") }
+    let .Some(url) = conn.url else { return .Lost("Invalid server address.") }
     let .Some(headers) = request_headers(conn, method, name, extra) else { return .Failed("A header contains a forbidden character.") }
     let h: u64 = 0
     try { h = net.http_open(url, "POST", headers, message)? } catch {

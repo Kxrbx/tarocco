@@ -14,7 +14,7 @@ fn a_project_server(name: str, print: str) -> app.Declared {
 
 fn bare() -> app.State {
     let s = app.State.new(tools.Settings {
-        provider: .OpenCodeGo, model: "m", mode: .Manual, theme: "light", gateway_url: ""
+        provider: .OpenCodeGo, model: "m", theme: "light", gateway_url: ""
         projects: ["C:\\a\\one"], trusted: ["C:\\a\\one"]
     })
     s.demo = true
@@ -190,6 +190,16 @@ test "the add form refuses what cannot run and keeps nothing once closed" {
             assert app.update(mut s, .Ext(.Save)).is_empty()
             assert !s.form.error.is_empty()
         }
+        // A variable in the address is filled at connection.
+        for target in ["https://$${HOST}/mcp", "http://localhost:$${PORT:-80}/mcp"] {
+            let _ = app.update(mut s, .Ext(.Name("v")))
+            let _ = app.update(mut s, .Ext(.Target(target.clone())))
+            assert !app.update(mut s, .Ext(.Save)).is_empty()
+            let _ = app.update(mut s, .Ext(.Remove("v")))
+            let _ = app.update(mut s, .Ext(.ConfirmRemove))
+            let _ = app.update(mut s, .Ext(.Open(.Add)))
+        }
+        let _ = app.update(mut s, .Ext(.Name("x")))
         let _ = app.update(mut s, .Ext(.Target("https://example.com/mcp")))
         let _ = app.update(mut s, .Input { field: .Vars, op: .Insert("Authorization=Bearer abc") })
         let out = app.update(mut s, .Ext(.Save))

@@ -7,7 +7,7 @@ fn thread(id: str, title: str, cwd: str, updated: i64) -> tools.Thread {
 
 fn fresh() -> app.State {
     let s = app.State.new(tools.Settings {
-        provider: .Claude, model: "sonnet", mode: .Manual, theme: "light"
+        provider: .Claude, model: "sonnet", theme: "light"
         gateway_url: "https://apis.opengateway.ai/v1", projects: ["C:\\a\\alpha", "C:\\a\\beta"], trusted: ["C:\\a\\alpha", "C:\\a\\beta"]
     })
     s.threads.push(thread("x", "Café", "C:\\a\\alpha", 1))
@@ -81,7 +81,7 @@ test "events go to the thread of their slot, not the open one" {
         s.current = "y"
         let _ = app.apply_event(mut s, 0, .Text("Hel"))
         let _ = app.apply_event(mut s, 0, .Text("lo"))
-        let _ = app.apply_event(mut s, 0, .Usage { input: 1200, output: 34, cost_usd: 0.0 })
+        let _ = app.apply_event(mut s, 0, .Usage { input: 1200, output: 34 })
         assert s.threads[1].messages.len() == 0
         assert s.threads[0].messages.len() == 2
         assert s.threads[0].messages[1].parts.len() == 1
@@ -173,6 +173,10 @@ test "a saved key leaves the field and only web links open" {
         assert app.valid_base_url("http://localhost:8080/v1")
         assert !app.valid_base_url("http://localhost.evil.test/v1")
         assert !app.valid_base_url("http://x.test")
+        // The form says what the engine will say.
+        assert app.valid_base_url("http://[::1]:8080/v1")
+        assert !app.valid_base_url("https://my_server.local/v1")
+        assert !app.valid_base_url("http://localhost:80@evil.test/v1")
     }
 }
 
@@ -235,7 +239,6 @@ test "the mode belongs to its thread; a new one is Manual whatever the others ar
         assert saves(out, "x")
         assert s.mode("x") == .AcceptEdits
         assert s.mode("y") == .Manual
-        assert s.settings.mode == .Manual
         let _ = app.apply(mut s, .OpenThread("y"))
         let _ = app.apply(mut s, .PickMode(.Plan))
         assert s.threads[0].mode == .AcceptEdits
@@ -495,5 +498,22 @@ test "an API key field belongs to each HTTP provider" {
         assert saved
         assert app.update(mut s, .Input { field: .ApiKey(.Groq), op: .Submit }).len() == 0
         assert app.has_key(s, .OpenAI) == false && app.has_key(s, .Groq) == false
+    }
+}
+
+test "a rejected Open Gateway address still shows its saved key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Http, tools.Dpapi } {
+        let td = std.r#test.TempDir.with_prefix("ba_gateway")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fake = std.sys.EnvMap.from([("APPDATA", "$root\\appdata")])?
+        provide { std.sys.Env.Fixed(fake) } {
+            assert tools.save_key(.OpenGateway, "made-up")
+            // Refused address, and no other key: nothing goes on the network.
+            let rep = app.serve(.Models("http://example.com"), false)
+            let listed = false
+            if rep is .Models { list, keys } { listed = list.is_empty() && keys.contains(.OpenGateway) }
+            assert listed
+        }
     }
 }

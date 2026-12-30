@@ -1,6 +1,6 @@
 # Architecture
 
-Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread. One forked engine per open thread. Two `std.sync.Channel`s per engine: `contract.Command` in, `contract.Event` out. The window polls every 30 ms only while an engine works.
+Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread. A pool of at most 4 forked engines, one per working thread. Two `std.sync.Channel`s per engine: `contract.Command` in, `contract.Event` out. The window polls every 30 ms only while an engine works.
 
 | Package (`src/`) | Role |
 |---|---|
@@ -8,7 +8,7 @@ Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread
 | `net` | WinHTTP by FFI and SSE framing, shared by the engines and MCP HTTP |
 | `servers` | MCP client: server definitions, `${VAR}` expansion, stdio and streamable HTTP, tools and calls |
 | `skills` | reads `SKILL.md` folders for the user and trusted projects, skill text and `/name` matching |
-| `llm` | OpenAI Chat Completions, tool loop, MCP tools and skills: OpenCode Go and Open Gateway |
+| `llm` | OpenAI Chat Completions, tool loop, MCP tools and skills, for every provider reached with an API key |
 | `claude` | drives the user's official `claude.exe` (stream-json), passing approved servers and skills |
 | `tools` | tools for the HTTP providers, permission verdicts, git diff, saved data, DPAPI keys |
 | `blocks` | draws messages, markdown, code, tools, permission card, diff review; owns `blocks.Msg` |

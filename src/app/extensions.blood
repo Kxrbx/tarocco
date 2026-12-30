@@ -179,14 +179,9 @@ pub fn status_of(s: app.State, name: str) -> (str, contract.ServerState) {
 
 // ---- Project servers ----------------------------------------------------------------------
 
-fn listed(list: Vec<str>, item: str) -> bool {
-    for x in list { if x == item { return true } }
-    false
-}
-
 /// Adds `item` or takes it out.
 fn flip(mut list: Vec<str>, item: str) {
-    if !listed(list, item) { list.push(item.clone()) }
+    if !list.contains(item) { list.push(item.clone()) }
     else {
         let all = std.mem.replace(mut list, [])
         for x in move all { if x != item { list.push(move x) } }
@@ -199,8 +194,8 @@ pub fn here(s: app.State) -> str {
     if s.settings.projects.is_empty() { "" } else { s.settings.projects[0].clone() }
 }
 
-pub fn approved(s: app.State, print: str) -> bool { listed(s.settings.approved_servers, print) }
-pub fn refused(s: app.State, print: str) -> bool { listed(s.refused, print) }
+pub fn approved(s: app.State, print: str) -> bool { s.settings.approved_servers.contains(print) }
+pub fn refused(s: app.State, print: str) -> bool { s.refused.contains(print) }
 
 /// The project servers still waiting for the user's answer.
 pub fn unanswered(s: app.State) -> Vec<u64> {
@@ -251,7 +246,7 @@ pub fn equipped(s: app.State, move job: contract.Job, found: Vec<contract.Skill>
 
 // ---- Skills and the `/` menu ---------------------------------------------------------------
 
-pub fn skill_on(s: app.State, name: str) -> bool { !listed(s.settings.skills_off, name) }
+pub fn skill_on(s: app.State, name: str) -> bool { !s.settings.skills_off.contains(name) }
 
 /// The skills the engines are given: those not switched off.
 pub fn job_skills(s: app.State, found: Vec<contract.Skill>) -> Vec<contract.Skill> {
@@ -320,11 +315,12 @@ fn typed_server(mut s: app.State) -> Option<contract.Server> {
     }
     let low = app.fold_text(target)
     if low.starts_with("http://") || low.starts_with("https://") {
-        if !app.valid_base_url(target) {
-            s.form.error = "Address refused: https:// is required (http only for localhost)."
-            return .None
-        }
-        return .Some(contract.Server { name: name.clone(), link: .Http { url: target.clone(), headers: move pairs }, enabled: true, scope: .User })
+        let server = contract.Server { name: name.clone(), link: .Http { url: target.clone(), headers: move pairs }, enabled: true, scope: .User }
+        // `${VAR}` is filled at connection, where the real address is checked: any value does here.
+        let any = ["$n=1" for n in servers.variables(server)]
+        if servers.expand(server, any) is .Some(filled) && filled.link is .Http { url, .. } && app.valid_base_url(url) { return .Some(move server) }
+        s.form.error = "Address refused: https:// is required (http only for localhost)."
+        return .None
     }
     let words = app.split_command(target) ?? {
         s.form.error = "A quote is not closed."

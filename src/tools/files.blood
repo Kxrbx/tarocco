@@ -57,12 +57,7 @@ priv fn encode(text: str, encoding: Encoding) -> Vec<u8> {
 }
 
 /// Longest prefix of at most `max` bytes that does not cut a character.
-priv fn cut(s: str, max: u64) -> str {
-    if s.len() <= max { return s.clone() }
-    let n = max
-    while n > 0 && (s.byte(n) & 0xc0) == 0x80 { n -= 1 }
-    s[0..n].clone()
-}
+priv fn cut(s: str, max: u64) -> str { s[0..s.floor_char_boundary(max)].clone() }
 
 priv fn lf(s: str) -> str { s.replace("\r\n", "\n") }
 

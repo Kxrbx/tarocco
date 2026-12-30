@@ -198,10 +198,7 @@ pub fn State.busy(s: app.State) -> bool {
     false
 }
 
-pub fn State.open(s: app.State, id: str) -> bool {
-    for f in s.folds { if f == id { return true } }
-    false
-}
+pub fn State.open(s: app.State, id: str) -> bool { s.folds.contains(id) }
 
 pub fn State.thread(s: app.State, id: str) -> Option<u64> {
     for i in 0..s.threads.len() { if s.threads[i].id == id { return .Some(i) } }
@@ -369,19 +366,8 @@ pub fn title_from(text: str) -> str {
 /// Only web links are ever handed to the system.
 pub fn web_url(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
 
-/// HTTPS, or plain HTTP to this PC only.
-pub fn valid_base_url(url: str) -> bool {
-    if url.starts_with("https://") { return url.len > 8 }
-    for host in ["http://localhost", "http://127.0.0.1"] {
-        if url.starts_with(host) {
-            let rest = url[host.len..url.len].clone()
-            return rest.is_empty() || rest.starts_with(":") || rest.starts_with("/")
-        }
-    }
-    false
-}
-
-pub fn provider_name(p: contract.Provider) -> str { contract.provider_label(p) }
+/// HTTPS, or plain HTTP to this PC only: the same rule as the one applied to every request.
+pub fn valid_base_url(url: str) -> bool { net.parse_url(url).is_some() }
 
 fn key_ix(s: app.State, p: contract.Provider) -> Option<u64> {
     for i in 0..s.key_edits.len() { if s.key_edits[i].provider == p { return .Some(i) } }
@@ -393,10 +379,7 @@ pub fn key_edit_of(s: app.State, p: contract.Provider) -> app.Editor {
     if app.key_ix(s, p) is .Some(i) { s.key_edits[i].edit.clone() } else { app.Editor {} }
 }
 
-pub fn has_key(s: app.State, p: contract.Provider) -> bool {
-    for k in s.key_has { if k == p { return true } }
-    false
-}
+pub fn has_key(s: app.State, p: contract.Provider) -> bool { s.key_has.contains(p) }
 
 pub fn mode_name(m: contract.Mode) -> str {
     match m {
@@ -406,18 +389,26 @@ pub fn mode_name(m: contract.Mode) -> str {
     }
 }
 
-/// The models offered by the picker: the Claude aliases, then what the HTTP providers listed.
-pub fn all_models(s: app.State) -> Vec<contract.Model> {
+/// The aliases Claude Code takes; their window size is not told.
+fn claude_models() -> Vec<contract.Model> {
     let out: Vec<contract.Model> = []
     for p in [("fable", "Claude Fable"), ("opus", "Claude Opus"), ("sonnet", "Claude Sonnet"), ("haiku", "Claude Haiku")] {
         out.push(contract.Model { id: p.0.clone(), name: p.1.clone(), provider: .Claude, context: 0 })
     }
+    out
+}
+
+/// The models offered by the picker: the Claude aliases, then what the HTTP providers listed.
+pub fn all_models(s: app.State) -> Vec<contract.Model> {
+    let out = claude_models()
     for m in s.models { out.push(m.clone()) }
     out
 }
 
+/// Drawn at each frame: unlike `all_models`, it copies none of the listed models.
 pub fn model_name(s: app.State, provider: contract.Provider, id: str) -> str {
-    for m in app.all_models(s) { if m.provider == provider && m.id == id { return m.name.clone() } }
+    if provider == .Claude { for m in claude_models() { if m.id == id { return m.name.clone() } } }
+    for m in s.models { if m.provider == provider && m.id == id { return m.name.clone() } }
     id.clone()
 }
 
@@ -566,7 +557,7 @@ pub fn diff_stat(diff: str) -> app.DiffStat {
 /// The window size of the current model, 0 when unknown.
 pub fn context_window(s: app.State) -> u64 {
     let (provider, model) = app.current_model(s)
-    for m in app.all_models(s) { if m.provider == provider && m.id == model { return m.context } }
+    for m in s.models { if m.provider == provider && m.id == model { return m.context } }
     0
 }
 
@@ -729,7 +720,6 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
             s.threads[i].mode = mode
             out.push(.SaveThread(thread.clone()))
         }
-        // Shown in the settings by round 5.
         .Server { name, state, tools, error } => {
             let all = std.mem.replace(mut s.status, [])
             for x in move all { if x.thread != thread || x.name != name { s.status.push(move x) } }
@@ -737,7 +727,7 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
         }
         .SignedOut(p) => {
             if p == .Claude { s.claude = 2 }
-            s.errors.insert(thread.clone(), "You are not connected to ${app.provider_name(p)}. Open settings to connect, then send your message again.")
+            s.errors.insert(thread.clone(), "You are not connected to ${contract.provider_label(p)}. Open settings to connect, then send your message again.")
         }
         .TurnEnd { error } => {
             s.engines[slot].running = false
@@ -942,10 +932,8 @@ fn toggle(mut s: app.State, id: str) {
 pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { std.sys.Fs } {
     let out: Vec<app.Action> = []
     match move msg {
-        .Draft(t) => s.composer.insert(t)
         .Send => send_message(mut s, mut out)
         .Stop => if s.slot(s.current) is .Some(slot) && s.engines[slot].running { out.push(.Tell { slot, cmd: .Interrupt }) }
-        .Poll => {}
         .NewThread(cwd) => new_thread(mut s, cwd, mut out)
         .OpenThread(id) => open_thread(mut s, id, mut out)
         .RenameThread { id, title } => if s.thread(id) is .Some(i) {
@@ -1098,10 +1086,6 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
             out.push(.Copy(text.clone()))
         }
         .OpenLink(url) => if app.web_url(url) { out.push(.OpenUrl(url.clone())) }
-        .SetKey { provider, key } => if app.key_ix(s, provider) is .Some(i) {
-            s.key_edits[i].edit.clear()
-            s.key_edits[i].edit.insert(key)
-        }
         .SaveKey(provider) => if app.key_ix(s, provider) is .Some(i) {
             let key: str = s.key_edits[i].edit.text.trim().clone()
             if !key.is_empty() {

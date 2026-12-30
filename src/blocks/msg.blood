@@ -2,10 +2,8 @@
 namespace blocks
 
 pub enum Msg {
-    Draft(str)
     Send
     Stop
-    Poll
     NewThread(str)
     OpenThread(str)
     RenameThread { id: str, title: str }
@@ -30,7 +28,6 @@ pub enum Msg {
     RevertHunk { file: str, hunk: u64 }
     Copy(str)
     OpenLink(str)
-    SetKey { provider: contract.Provider, key: str }
     SaveKey(contract.Provider)
     RemoveKey(contract.Provider)
     /// Second click for a revert that deletes a file git does not know.

@@ -241,7 +241,7 @@ fn drive(script: Vec<llm.Mock>, allow: bool, stop_at: str, again: bool) -> llm.T
                     }
                 }
                 .AskCancelled(_) => log.push("[cancelled]")
-                .Usage { input, output, cost_usd } => log.push("[usage:$input/$output]")
+                .Usage { input, output } => log.push("[usage:$input/$output]")
                 .TurnEnd { error } => {
                     log.push("[turn:$error]")
                     turns -= 1

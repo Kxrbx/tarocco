@@ -48,11 +48,6 @@ struct Conn {
 /// A tool argument the server wants copied into an HTTP header (`x-mcp-header`).
 priv struct Mirror { header: str, path: Vec<str> }
 
-priv fn contains_str(list: Vec<str>, value: str) -> bool {
-    for x in list { if x == value { return true } }
-    false
-}
-
 struct Tool {
     conn: u64
     real: str
@@ -205,7 +200,7 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
         conn.version = ""
         match reply {
             .Got(m) => {
-                if contains_str(strings_at(m, "result", "", "supportedVersions"), MODERN) { return settle_modern(mut conn, m) }
+                if strings_at(m, "result", "", "supportedVersions").contains(MODERN) { return settle_modern(mut conn, m) }
                 let code = error_code(m)
                 if code == -32020 || code == -32021 { return "The server refused the request (error $code)." }
             }
@@ -230,10 +225,11 @@ priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadl
     let reply = ask(mut conn, "initialize", "", [], HELLO, pending, left(deadline, limits.grace_ms), limits.bytes, never)
     match reply {
         .Got(m) => {
-            if contains_str(strings_at(m, "result", "", "supportedVersions"), MODERN) { return settle_modern(mut conn, m) }
+            if strings_at(m, "result", "", "supportedVersions").contains(MODERN) { return settle_modern(mut conn, m) }
             if error_code(m) != 0 { return "The server refused initialization (error ${error_code(m)})." }
             let version = try { std.json.Cursor.new(std.bytes.of_str(m)).field("result")?.field("protocolVersion")?.as_str()? } catch { _ => "" }
-            let known = contains_str(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"], version)
+            let older: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+            let known = older.contains(version)
             if !known {
                 return "This server speaks an MCP version that Tarocco does not know."
             }
@@ -283,7 +279,7 @@ priv fn mirrors_in(schema: std.json.Cursor, path: Vec<str>, mut out: Vec<servers
         if f.value.get_field("x-mcp-header")? is .Some(h) {
             let header = if h.kind()? is .Str { h.as_str()? } else { "" }
             let kind = if f.value.get_field("type")? is .Some(t) { if t.kind()? is .Str { t.as_str()? } else { "" } } else { "" }
-            if !header_token(header) || !contains_str(["string", "integer", "boolean"], kind) || out.len() >= 16 { return false }
+            if !header_token(header) || !(kind == "string" || kind == "integer" || kind == "boolean") || out.len() >= 16 { return false }
             for m in out { if std.text.lower(m.header) == std.text.lower(header) { return false } }
             out.push(Mirror { header, path: here.clone() })
         }
@@ -526,11 +522,6 @@ priv fn open_with(list: Vec<contract.Server>, cwd: str, env: Vec<str>, limits: s
     }
     for i in 0..wanted.len() { connect(mut hub, i, wanted[i], cwd, around, deadline) }
     hub
-}
-
-/// A hub with no server, for an engine before its servers are opened.
-pub fn empty() -> servers.Hub {
-    Hub { conns: Vec.new_linear<servers.Conn>(), tools: [], notices: [], secrets: [], limits: Limits {} }
 }
 
 /// Starts every enabled server of `list` and waits for its tools. It expands `${VAR}` itself: do

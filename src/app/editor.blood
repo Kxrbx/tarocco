@@ -1,5 +1,5 @@
-// Multi-line text editing: `pkg/ui` only edits single-line fields, so the composer and the
-// masked key fields keep their own text, caret and selection here. Offsets are bytes.
+// Text editing: the composer, the masked key fields and the server form keep their own text,
+// caret and selection here. Offsets are bytes.
 namespace app
 
 pub struct Editor {
@@ -124,7 +124,6 @@ pub fn wrap(text: str, width: f32, measure: str -> f32) -> Vec<app.Line> {
     lines
 }
 
-/// The index of the line that holds the caret.
 /// `wrap` for a file path: lines break after a separator, and inside a name only when the name
 /// alone is wider than the line.
 pub fn wrap_path(path: str, width: f32, measure: str -> f32) -> Vec<app.Line> {
@@ -154,6 +153,7 @@ pub fn wrap_path(path: str, width: f32, measure: str -> f32) -> Vec<app.Line> {
     out
 }
 
+/// The index of the line that holds the caret.
 pub fn line_of(lines: Vec<app.Line>, at: u64) -> u64 {
     let found: u64 = 0
     for i in 0..lines.len() { if lines[i].start <= at { found = i } }

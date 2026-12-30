@@ -15,12 +15,7 @@ fn clean(s: str) -> str {
 }
 
 /// At most `max` bytes, never cutting a character.
-fn cut(s: str, max: u64) -> str {
-    if s.len() <= max { return s.clone() }
-    let end = max
-    while end > 0 && (s.byte(end) & 0xc0) == 0x80 { end -= 1 }
-    s[0..end].clone()
-}
+fn cut(s: str, max: u64) -> str { s[0..s.floor_char_boundary(max)].clone() }
 
 /// The head and the tail of a long result.
 fn clip(s: str) -> str {

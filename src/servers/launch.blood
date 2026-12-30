@@ -5,7 +5,7 @@ namespace servers
 priv const CMD_LINE_MAX: u64 = 8000
 
 /// True when `path` is `base` or lies inside it.
-priv fn inside(path: str, base: str) -> bool {
+pub fn inside(path: str, base: str) -> bool {
     let p = std.text.lower(path.replace("/", "\\"))
     let f = std.text.lower(base.replace("/", "\\"))
     while p.ends_with("\\") { p = p[0..p.len() - 1].clone() }
@@ -119,7 +119,7 @@ fn child_env(base: Vec<str>, own: Vec<contract.Pair>) -> Vec<str> {
 
 /// This process's environment as "NAME=value". `std.sys.Env` cannot be used from an engine's
 /// thread, so `cmd` prints it (`/u`: in UTF-16).
-fn read_environment() -> Vec<str> needs { std.sys.Process } {
+pub fn read_environment() -> Vec<str> needs { std.sys.Process } {
     let cmd = std.sys.command("cmd.exe")
     for a in ["/u", "/d", "/c", "set"] { std.sys.arg(mut cmd, a) }
     let text = try {
@@ -132,6 +132,11 @@ fn read_environment() -> Vec<str> needs { std.sys.Process } {
         }
         std.sys.utf16_to_utf8(units)?
     } catch { _ => "" }
+    servers.env_lines(text)
+}
+
+/// The lines of `set` as one "NAME=value" per variable.
+pub fn env_lines(text: str) -> Vec<str> {
     let lines: Vec<str> = []
     for line in text.lines() {
         // A line with no `=` is the rest of a value that holds a line break.

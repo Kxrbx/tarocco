@@ -17,7 +17,6 @@ pub struct Tokens {
     hairline: ui.Color
     ring: ui.Color
     composer: ui.Color
-    focus: ui.Color
     hover: ui.Color
     hover2: ui.Color
     field: ui.Color
@@ -39,7 +38,7 @@ pub fn tokens(dark: bool) -> app.Tokens {
             dark: true, bg: rgb(0x17181A), fg: rgb(0xF2F3F4), popover: rgb(0x232427), sidebar: rgb(0x1C1D1F)
             primary: rgb(0xF2F3F4), primary_fg: rgb(0x17181A), muted: rgb(0x1F2022), muted_fg: rgb(0xA5A8AD)
             destructive: rgb(0xEE5C61), border: rgb(0x2E3033), hairline: rgb(0x27282B), ring: rgb(0x3D9AFF)
-            composer: rgb(0x232427), focus: rgb(0x3A3C40), hover: rgb(0x2A2B2E), hover2: rgb(0x313236), field: rgb(0x2B2C2F)
+            composer: rgb(0x232427), hover: rgb(0x2A2B2E), hover2: rgb(0x313236), field: rgb(0x2B2C2F)
             selection: rgb(0x203B57), accent_tint: rgb(0x1D2F43), blue: rgb(0x3D9AFF), add: rgb(0x3CBB72), del: rgb(0xEE5C61)
             warn_fg: rgb(0xF68F3C), warn_bg: rgb(0x36281B), warn_border: rgb(0x6E4A2A)
         }
@@ -48,7 +47,7 @@ pub fn tokens(dark: bool) -> app.Tokens {
             dark: false, bg: rgb(0xFAFAFB), fg: rgb(0x1F2124), popover: rgb(0xFFFFFF), sidebar: rgb(0xF1F2F3)
             primary: rgb(0x1F2124), primary_fg: rgb(0xFFFFFF), muted: rgb(0xF7F8F9), muted_fg: rgb(0x62656B)
             destructive: rgb(0xE3474C), border: rgb(0xECEDEF), hairline: rgb(0xF3F4F5), ring: rgb(0x0285FF)
-            composer: rgb(0xFFFFFF), focus: rgb(0xE0E2E5), hover: rgb(0xF4F5F6), hover2: rgb(0xE7E9EB), field: rgb(0xF2F2F3)
+            composer: rgb(0xFFFFFF), hover: rgb(0xF4F5F6), hover2: rgb(0xE7E9EB), field: rgb(0xF2F2F3)
             selection: rgb(0xE9F3FF), accent_tint: rgb(0xE9F3FF), blue: rgb(0x0285FF), add: rgb(0x199A4D), del: rgb(0xE3474C)
             warn_fg: rgb(0xD8660A), warn_bg: rgb(0xFDF1E5), warn_border: rgb(0xF3C89B)
         }
