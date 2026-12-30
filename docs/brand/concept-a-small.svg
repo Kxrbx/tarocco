@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-<title>Tarocco - concept A</title>
-<path fill="#F8E3C2" d="M25 128A103 103 0 1 1 231 128A103 103 0 1 1 25 128Z"/>
-<path fill="#E2661D" fill-rule="evenodd" d="M4 128A124 124 0 1 1 252 128A124 124 0 1 1 4 128ZM26 128A102 102 0 1 1 230 128A102 102 0 1 1 26 128Z"/>
-<path fill="#B3213A" stroke="#B3213A" stroke-width="8" stroke-linejoin="round" d="M127.77 128L62.03 183.17A86 86 0 0 1 62.03 72.83Z"/>
-<path fill="#B3213A" stroke="#B3213A" stroke-width="8" stroke-linejoin="round" d="M196.23 128L99.52 46.85A86 86 0 1 1 99.52 209.15Z"/>
-</svg>

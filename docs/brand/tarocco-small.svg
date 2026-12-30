@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<title>Tarocco</title>
+<path fill="#D0304A" fill-rule="evenodd" d="M4 128A124 124 0 1 1 252 128A124 124 0 1 1 4 128ZM22 128A106 106 0 1 1 234 128A106 106 0 1 1 22 128Z"/>
+<g transform="translate(128 128) scale(.94) translate(-128 -128)">
+<path fill="#D0304A" stroke="#D0304A" stroke-width="8" stroke-linejoin="round" d="M127.77 128L62.03 183.17A86 86 0 0 1 62.03 72.83Z"/>
+<path fill="#D0304A" stroke="#D0304A" stroke-width="8" stroke-linejoin="round" d="M196.23 128L99.52 46.85A86 86 0 1 1 99.52 209.15Z"/>
+</g>
+</svg>

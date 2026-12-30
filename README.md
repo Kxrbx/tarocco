@@ -1,9 +1,4 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wordmark-a-dark.svg">
-    <img src="docs/brand/wordmark-a-light.svg" alt="Tarocco" width="360">
-  </picture>
-</h1>
+<h1><img src="docs/brand/tarocco-wordmark.svg" alt="Tarocco" width="360"></h1>
 
 A native Windows desktop app for coding agents, written in [Blood](https://blood-lang.org). One window for your threads, whichever service answers. Named after the Sicilian blood orange.
 
