@@ -1,4 +1,9 @@
-# Tarocco
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wordmark-a-dark.svg">
+    <img src="docs/brand/wordmark-a-light.svg" alt="Tarocco" width="360">
+  </picture>
+</h1>
 
 A native Windows desktop app for coding agents, written in [Blood](https://blood-lang.org). One window for your threads, whichever service answers. Named after the Sicilian blood orange.
 
@@ -42,3 +47,5 @@ Third-party parts keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](TH
 The interface is a rewrite in Blood of ideas and values from [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Tarocco is an independent project. It is not affiliated with or endorsed by Anthropic, OpenCode, OpenGateway, assistant-ui or the Blood project. Product names belong to their owners.
+
+The logo lettering is drawn from [Cascadia Code](https://github.com/microsoft/cascadia-code) (SIL Open Font License 1.1).
