@@ -24,20 +24,13 @@ test "claude.exe is never taken from the project or the current directory" {
     assert claude.allowed_dir("C:\\Users\\me\\.local\\bin", home, "C:\\other", home)
 }
 
-fn run_rule(command: str) -> str needs { std.sys.Fs } {
-    claude.remembered("Bash", "{\"command\":${std.json.encode(command.clone())}}", "")
-}
-
-test "always is never wider than the command or file asked about" {
-    provide { std.sys.Host } {
-        assert run_rule("python x.py").contains("\"ruleContent\":\"python x.py\"")
-        for wide in ["*", "python:*", "rm *.log", "a\nb", "  ", ""] { assert run_rule(wide) == "" }
-        assert claude.remembered("Write", "{}", "C:\\p\\a.txt").contains("\"toolName\":\"Edit\",\"ruleContent\":\"//c/p/a.txt\"")
-        assert claude.remembered("Read", "{}", "C:\\p\\[id].tsx") == ""
-        // A folder rule would cover everything in it.
-        assert claude.remembered("Edit", "{}", std.sys.Env.var("SystemRoot") ?? "C:\\Windows") == ""
-        assert claude.remembered("WebFetch", "{\"url\":\"https://x\"}", "") == ""
-    }
+test "always is never wider than the command, file or tool asked about" {
+    let dir = "python x.py"
+    assert claude.always_key("Bash", "{\"command\":\"$dir\"}", "") == "Bash\npython x.py"
+    assert claude.always_key("Write", "{}", "C:\\p\\a.txt") == "Write\nC:\\p\\a.txt"
+    assert claude.always_key("mcp__s__t", "{\"a\":1}", "") == "mcp__s__t"
+    assert claude.always_key("WebFetch", "{\"url\":\"https://x\"}", "") == ""
+    assert claude.always_key("Bash", "{}", "") == ""
 }
 
 test "only loggedIn is read from auth status" {
@@ -61,7 +54,10 @@ fn shown(e: contract.Event) -> str {
         .Usage { input, output, cost_usd } => "usage:$input:$output:${(cost_usd * 10.0 + 0.5).to_u64()}"
         .ModeChanged(mode) => "mode:${match mode { .Manual => "manual", .AcceptEdits => "edits", .Plan => "plan" }}"
         .SignedOut(_) => "signedout"
-        .Server { name, .. } => "server:$name"
+        .Server { name, state, tools, error } => {
+            let st = match state { .Starting => "Starting", .Ready => "Ready", .Failed => "Failed", .Stopped => "Stopped" }
+            "server:$name:$st:$tools:$error"
+        }
         .TurnEnd { error } => "turn:$error"
     }
 }
@@ -121,16 +117,15 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
     ok = ok && has(log, "|false|") && has(log, "\\project é\\a.txt|") && has(log, "@@ -1,5 +1,5 @@\n zero\n-one\n+two\n l0\n")
     let _ = cmds.send(.Answer { request: "p1", allow: true, always: true })
     log = until(events, "turn:")
-    // "Always" is this very file, not the suggested switch to acceptEdits.
-    ok = ok && has(log, "\"rules\":[{\"toolName\":\"Edit\",\"ruleContent\":\"//") && has(log, "/project é/a.txt\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
+    // Nothing is handed to the CLI: the suggested switch to acceptEdits least of all.
+    ok = ok && has(log, "\"behavior\":\"allow\",\"updatedInput\":{") && !log.contains("updatedPermissions")
     ok = ok && !log.contains("setMode") && !log.contains("mode:")
     ok = ok && has(log, "end:t1:true:done:--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n")
 
+    // The same file again: allowed without a card.
     turn(cmds, "tool")
-    log = until(events, "ask:")
-    let _ = cmds.send(.Answer { request: "p1", allow: false, always: true })
     log = until(events, "turn:")
-    ok = ok && has(log, "\"behavior\":\"deny\",\"message\":") && has(log, "end:t1:false:refused:\n") && !log.contains("updatedPermissions")
+    ok = ok && has(log, "end:t1:true:done:") && !log.contains("ask:")
 
     turn(cmds, "patch")
     log = until(events, "turn:")
@@ -152,9 +147,17 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "rules")
     log = until(events, "ask:")
+    let _ = cmds.send(.Answer { request: "p4", allow: false, always: true })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"behavior\":\"deny\",\"message\":")
+    turn(cmds, "rules")
+    log = until(events, "ask:p4")
     let _ = cmds.send(.Answer { request: "p4", allow: true, always: true })
     log = until(events, "turn:")
-    ok = ok && has(log, "\"updatedPermissions\":[{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"npm test\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}")
+    ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("updatedPermissions")
+    turn(cmds, "rules")
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("ask:")
 
     turn(cmds, "touch")
     log = until(events, "ask:p6")
@@ -174,7 +177,12 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
     ok = ok && has(asked(log, "p6"), "p6:t-p6:Read:one two:")
     log = until(events, "turn:")
     // Outside the project: asked every time, nothing is remembered.
-    ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("updatedPermissions")
+    ok = ok && has(log, "\"behavior\":\"allow\"")
+    turn(cmds, "touch")
+    log = until(events, "ask:p6")
+    ok = ok && has(log, "ask:p6:")
+    let _ = cmds.send(.Answer { request: "p6", allow: true, always: false })
+    log = until(events, "turn:")
 
     // The CLI changing mode by itself moves the picker.
     turn(cmds, "enterplan")
@@ -219,7 +227,7 @@ fn script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<con
 
     turn(cmds, "noisy")
     log = until(events, "turn:")
-    ok = ok && has(log, "text:calm\n")
+    ok = ok && has(log, "text:quiet\n")
 
     turn(cmds, "wait")
     log = until(events, "text:waiting")
@@ -312,7 +320,103 @@ fn fake_env(bin: str, home: str) -> Vec<str> needs { std.sys.Env } {
     ["PATH=$bin", "USERPROFILE=$home", "SystemRoot=$keep"]
 }
 
-fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero } {
+fn mcp_script(cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    let ok = true
+
+    turn(cmds, "vars")
+    let log = until(events, "turn:")
+    // Only placeholders on the command line; the values are behind them in the environment.
+    let line = log.split("values=")[0].clone()
+    ok = ok && has(line, "--mcp-config={\"mcpServers\":{\"my.srv\":{\"type\":\"stdio\",\"command\":\"$${TAROCCO_MCP_")
+    ok = ok && !line.contains("srv-h") && !line.contains("SECRET-")  && !line.contains("tok-éè")
+    ok = ok && has(log, "values=srv-h;--x;tok-éè-SECRET")
+    ok = ok && has(line, "\"disableSkillShellExecution\":true") && has(line, "\"disabledMcpjsonServers\":[\"alpha\",\"b\\\"c\"]")
+    ok = ok && has(line, "\"Bash(*TAROCCO_*)\"") && !line.contains("--strict-mcp-config")
+    // Its variable is missing: left out, and said so.
+    ok = ok && has(log, "server:web:Failed:0:missing environment variable") && !line.contains("\"web\"")
+
+    // Started in Plan.
+    turn(cmds, "servers")
+    log = until(events, "turn:")
+    ok = ok && has(log, "server:my.srv:Ready:2:\n") && has(log, "server:slow:Starting:0:\n") && has(log, "server:down:Failed:0:")
+    ok = ok && has(log, "server:bad:Failed:0:") && !log.contains("SECRET-42")
+    turn(cmds, "mcp")
+    log = until(events, "ask:m1")
+    // The late server arrives with the status; only the changed one is said again.
+    ok = ok && has(log, "server:slow:Ready:0:") && !log.contains("server:my.srv")
+    // The tool that writes is refused without a card, the one that reads asks.
+    ok = ok && !log.contains("ask:m2")
+    ok = ok && has(log, "ask:m1:t-m1:mcp__my_srv__look::{\"q\":1}")
+    let _ = cmds.send(.Answer { request: "m1", allow: true, always: true })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"request_id\":\"m2\",\"response\":{\"behavior\":\"deny\"")
+
+    let _ = cmds.send(.SetMode(.Manual))
+    log = until(events, "text:")
+    // Nothing was remembered in Plan.
+    turn(cmds, "again")
+    log = until(events, "ask:")
+    ok = ok && has(log, "ask:m3:")
+    let _ = cmds.send(.Answer { request: "m3", allow: true, always: false })
+    log = until(events, "turn:")
+
+    turn(cmds, "mcp")
+    log = until(events, "ask:m1")
+    ok = ok && has(log, "ask:m2:")
+    let _ = cmds.send(.Answer { request: "m2", allow: true, always: true })
+    let _ = cmds.send(.Answer { request: "m1", allow: true, always: true })
+    log = until(events, "turn:")
+    // "Always" is this tool of this server.
+    turn(cmds, "again")
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"behavior\":\"allow\"") && !log.contains("ask:")
+
+    // In Plan, what was remembered in Manual does not apply.
+    turn(cmds, "turned")
+    log = until(events, "turn:")
+    ok = ok && has(log, "mode:plan\n")
+    turn(cmds, "mcp")
+    log = until(events, "ask:m1")
+    ok = ok && !log.contains("ask:m2") && has(log, "ask:m1:")
+    let _ = cmds.send(.Answer { request: "m1", allow: true, always: false })
+    log = until(events, "turn:")
+    ok = ok && has(log, "\"request_id\":\"m2\",\"response\":{\"behavior\":\"deny\"")
+
+    turn(cmds, "boom")
+    log = until(events, "turn:")
+    ok = ok && has(log, "turn:token ••• refused")
+
+    // A skill the CLI does not know is sent as its instructions, with no file mention left.
+    turn(cmds, "/hello world")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:got:Skill \"hello\"") && has(log, "Say world") && has(log, "@ secret.txt") && !log.contains("@secret")
+    turn(cmds, "/at x @a")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:got:/at x @a\n")
+    turn(cmds, "/zzz")
+    log = until(events, "turn:")
+    ok = ok && has(log, "text:got:/zzz\n")
+
+    let _ = cmds.send(.Shutdown)
+    ok
+}
+
+fn play(job: contract.Job, env: Vec<str>, use_mcp: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move cmds)
+    let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move events)
+    let ok = false
+    scope {
+        let worker = fork { claude.engine(job, env, cmds, events) }
+        ok = if use_mcp { mcp_script(cmds, events) } else { script(cmds, events) }
+        std.sync.Channel.close(cmds)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+    ok
+}
+
+fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Random } fails { std.sys.IoError, std.sys.Nonzero } {
     let bin = "$dir\\zone\\bin"
     let project = "$dir\\project é"
     let home = "$dir\\home"
@@ -341,19 +445,31 @@ fn engine_test(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.s
     assert claude.locate(env, "$dir\\zone") is .None
     flood_test("$bin\\claude.exe")?
 
-    let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
-    defer std.sync.Channel.release(move cmds)
-    let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
-    defer std.sync.Channel.release(move events)
-    let job = contract.Job { provider: .Claude, model: "haiku", mode: .Manual, cwd: project, session: "", base_url: "", key: "", history: [] }
-    let ok = false
-    scope {
-        let worker = fork { claude.engine(job, env, cmds, events) }
-        ok = script(cmds, events)
-        std.sync.Channel.close(cmds)
-        let _ = std.tasks.Task.join_ok(move worker)
+    let job = contract.Job { provider: .Claude, model: "haiku", mode: .Manual, cwd: project.clone(), session: "", base_url: "", key: "", history: [] }
+    assert play(job, env, false)
+
+    // The project's own servers are named to be turned off, escapes and repeats included.
+    std.sys.write_text("$project\\.mcp.json", "{\"mcpServers\":{\"alpha\":{}},\"mcpServers\":{\"b\\\"c\":{}}}")?
+    std.sys.Fs.make_dir_all("$project\\.agents\\skills\\hello")?
+    std.sys.write_text("$project\\.agents\\skills\\hello\\SKILL.md", "---\nname: hello\ndescription: d\n---\nSay $$ARGUMENTS then @secret.txt\n")?
+    let skill = contract.Skill { name: "hello", description: "d", dir: "$project\\.agents\\skills\\hello", scope: .Project, by_model: true, by_user: true, in_claude: false }
+    let known = contract.Skill { name: "at", description: "d", dir: "$project\\.claude\\skills\\at", scope: .Project, by_model: true, by_user: true, in_claude: true }
+    let local = contract.Server {
+        name: "my.srv",
+        link: .Stdio { command: "srv-$${HOME_X}", args: ["--x"], env: [contract.Pair { name: "TOKEN", value: "tok-éè-SECRET" }] },
+        enabled: true,
+        scope: .User,
     }
-    assert ok
+    let web = contract.Server {
+        name: "web",
+        link: .Http { url: "https://h.test/mcp", headers: [contract.Pair { name: "Authorization", value: "Bearer $${NOPE}" }] },
+        enabled: true,
+        scope: .User,
+    }
+    let with = env.clone()
+    with.push("HOME_X=h")
+    let second = contract.Job { provider: .Claude, model: "", mode: .Plan, cwd: project.clone(), session: "", base_url: "", key: "", history: [], servers: [local, web], skills: [skill, known] }
+    assert play(second, with, true)
 }
 
 test "the engine against a fake claude.exe" {

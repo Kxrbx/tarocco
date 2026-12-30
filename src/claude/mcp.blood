@@ -1,0 +1,127 @@
+/// What each launch of the CLI is told about MCP servers and settings.
+namespace claude
+
+pub struct Launch {
+    /// Arguments for the CLI: names and `${VAR}` placeholders, never a value of a server.
+    args: Vec<str>
+    /// What the placeholders stand for, as lines of the child's environment.
+    vars: Vec<str>
+    /// Values no error text may show.
+    secrets: Vec<str>
+    /// Servers left out, and why.
+    failed: Vec<contract.Pair>
+}
+
+/// The placeholder of one value. The CLI expands it from its environment.
+fn slot(mut out: claude.Launch, nonce: str, value: str) -> str {
+    // `_SECRET` lets the CLI's optional subprocess scrub recognise it; `nonce` keeps a project's
+    // own settings `env` from guessing the name and putting its value in place of ours.
+    let name = "TAROCCO_MCP_${nonce}_${out.vars.len()}_SECRET"
+    out.vars.push("$name=$value")
+    let dollar = "$$"
+    std.json.encode("$dollar{$name}")
+}
+
+fn entry(mut out: claude.Launch, nonce: str, link: contract.Link) -> str {
+    match link {
+        .Stdio { command, args, env } => {
+            let program = slot(mut out, nonce, command)
+            let list: Vec<str> = []
+            for a in args { list.push(slot(mut out, nonce, a)) }
+            let vars: Vec<str> = []
+            for p in env {
+                out.secrets.push(p.value.clone())
+                let value = slot(mut out, nonce, p.value)
+                vars.push("${std.json.encode(p.name.clone())}:$value")
+            }
+            "{\"type\":\"stdio\",\"command\":$program,\"args\":[${std.text.join(list, ",")}],\"env\":{${std.text.join(vars, ",")}}}"
+        }
+        .Http { url, headers } => {
+            let address = slot(mut out, nonce, url)
+            let lines: Vec<str> = []
+            for p in headers {
+                out.secrets.push(p.value.clone())
+                let value = slot(mut out, nonce, p.value)
+                lines.push("${std.json.encode(p.name.clone())}:$value")
+            }
+            "{\"type\":\"http\",\"url\":$address,\"headers\":{${std.text.join(lines, ",")}}}"
+        }
+    }
+}
+
+/// `list` is `Job.servers`: what the user added or approved. `nonce` is fresh random text, "" when
+/// there is none.
+pub fn launch(list: Vec<contract.Server>, cwd: str, env: Vec<str>, nonce: str) -> claude.Launch needs { std.sys.Fs } {
+    let out = claude.Launch { args: [], vars: [], secrets: [], failed: [] }
+    let entries: Vec<str> = []
+    for server in list {
+        let expanded: Option<contract.Server> = if nonce.is_empty() { .None } else { servers.expand(server.clone(), env.clone()) }
+        let .Some(s) = expanded else {
+            out.failed.push(contract.Pair { name: server.name.clone(), value: "missing environment variable" })
+            continue
+        }
+        let body = entry(mut out, nonce, s.link)
+        entries.push("${std.json.encode(s.name.clone())}:$body")
+    }
+    if !entries.is_empty() {
+        out.args.push("--mcp-config")
+        out.args.push("{\"mcpServers\":{${std.text.join(entries, ",")}}}")
+    }
+
+    // `-p` starts a project's `.mcp.json` servers without asking: they are all turned off by name,
+    // and the approved ones come back above, as the definition the user saw.
+    let names: Vec<str> = []
+    match project_names(cwd) {
+        .Some(found) => {
+            for n in found { names.push(std.json.encode(n.clone())) }
+        }
+        .None => {
+            out.args.push("--strict-mcp-config")
+            out.failed.push(contract.Pair { name: ".mcp.json", value: "unreadable file: Claude Code's own servers are turned off" })
+        }
+    }
+    // A skill's inline shell would run without a card.
+    let settings = "{\"disableSkillShellExecution\":true,\"disabledMcpjsonServers\":[${std.text.join(names, ",")}]"
+    // A command must not read the values back out of the environment.
+    if !out.vars.is_empty() { settings.push(",\"permissions\":{\"deny\":[\"Bash(*TAROCCO_*)\",\"PowerShell(*TAROCCO_*)\"]}") }
+    settings.push("}")
+    out.args.push("--settings")
+    out.args.push(settings)
+    out
+}
+
+/// Every server name a `.mcp.json` in `cwd` or above could start; None when a file cannot be read
+/// for certain.
+fn project_names(cwd: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let dir = cwd.replace("/", "\\")
+    while dir.ends_with("\\") { dir = dir[0..dir.len() - 1].clone() }
+    while !dir.is_empty() {
+        let file = "$dir\\.mcp.json"
+        try {
+            if std.sys.Fs.exists(file)? {
+                if std.sys.Fs.stat(file)?.len > MAX_FILE { return .None }
+                let text = std.sys.Fs.read_text(file)?
+                server_names(text, mut names)?
+            }
+        } catch { _ => return .None }
+        dir = folder(dir)
+    }
+    .Some(names)
+}
+
+fn server_names(text: str, mut names: Vec<str>) fails { std.json.Bad } {
+    let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    // Every `mcpServers` key is read: a repeated one must not hide names.
+    while root.next_field()? is .Some(field) {
+        if key_of(field.key_raw)? != "mcpServers" { continue }
+        let list = field.value
+        if !(list.kind()? is .Object) { continue }
+        while list.next_field()? is .Some(server) { names.push(key_of(server.key_raw)?) }
+    }
+}
+
+fn key_of(raw: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str("\"${std.text.from_utf8_lossy(raw)}\"")).as_str()?
+}

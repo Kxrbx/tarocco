@@ -208,6 +208,12 @@ test "card: warning from `outside`, resolved target when it differs" {
     assert t.contains("protected file") && t.contains("C:\\elsewhere\\notes.txt")
 }
 
+test "card: an MCP tool names itself and its always button stays one tool" {
+    let a = ask_of("mcp__weather__forecast", "{\"city\":\"Paris\"}")
+    let t = drawn_card([], a)
+    assert t.contains("Use an MCP tool") && t.contains("Always allow this tool") && t.contains("mcp__weather__forecast")
+}
+
 test "card: \"always\" is not offered for a target that is always asked about" {
     let a = ask_of("write", "{\"path\":\".env\",\"content\":\"x\"}")
     assert drawn_card([], a).contains("Always allow")

@@ -2,7 +2,7 @@
 namespace claude
 
 /// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
-pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     claude.engine(job, claude.child_env(), cmds, events)
 }
 
@@ -17,8 +17,10 @@ pub fn sign_in() needs { std.sys.Process, std.sys.Fs } {
 }
 
 /// `run` with the child's environment given.
-pub fn engine(job: contract.Job, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+pub fn engine(job: contract.Job, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     let st = claude.new_state(job.cwd, job.session, job.model, job.mode)
+    st.servers = job.servers.clone()
+    st.skills = job.skills.clone()
     while !st.quit {
         let next = try cmds.recv()
         let .Ok(cmd) = move next else { break }
@@ -66,8 +68,10 @@ fn forward(mut st: claude.State, events: std.sync.Channel<contract.Event>) {
     st.emit = []
 }
 
-fn command_line(exe: str, env: Vec<str>, st: claude.State) -> std.sys.Command {
+fn command_line(exe: str, env: Vec<str>, st: claude.State, launch: claude.Launch) -> std.sys.Command {
     let cmd = std.sys.command(exe)
+    // First: `--mcp-config` takes every argument up to the next flag.
+    for a in launch.args { std.sys.arg(mut cmd, a) }
     for a in ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode"] {
         std.sys.arg(mut cmd, a)
     }
@@ -81,12 +85,22 @@ fn command_line(exe: str, env: Vec<str>, st: claude.State) -> std.sys.Command {
         std.sys.arg(mut cmd, st.session)
     }
     std.sys.in_dir(mut cmd, st.cwd)
-    cmd.env = .Some(env.clone())
+    let child = env.clone()
+    for line in launch.vars { child.push(line.clone()) }
+    cmd.env = .Some(move child)
     cmd
 }
 
+/// Fresh random text for one launch's variable names, "" if the system gives none.
+fn nonce() -> str needs { std.sys.Random } {
+    let out = ""
+    let bytes = try { std.sys.Random.bytes(8)? } catch { _ => return "" }
+    for b in bytes { out.push("${b}x") }
+    out
+}
+
 /// One CLI process, from its launch to its death or `Shutdown`.
-fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs } {
+fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
     claude.reset(mut st)
     let refused = claude.refusal(st)
     if !refused.is_empty() {
@@ -102,7 +116,10 @@ fn serve(mut st: claude.State, env: Vec<str>, cmds: std.sync.Channel<contract.Co
         claude.end_turn(mut st, "Claude Code (claude.exe) not found. Install it and try again")
         return
     }
-    let cmd = command_line(exe, env, st)
+    let launch = claude.launch(st.servers, st.cwd, env, nonce())
+    st.secrets = launch.secrets.clone()
+    for server in launch.failed { claude.report(mut st, server.name, .Failed, 0, server.value) }
+    let cmd = command_line(exe, env, st, launch)
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         pump(mut child, mut st, cmds, events)

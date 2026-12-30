@@ -47,7 +47,35 @@ fn tool_result(id: str, is_error: str, content: str, extra: str) needs { std.sys
 
 fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     let edit = "{\"file_path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}"
-    if name == "args" {
+    if name.starts_with("/") || name.starts_with("Skill ") {
+        text("m0", "got:$name")
+        done("0.6")
+    } else if name == "vars" {
+        let found: Vec<str> = []
+        for i in 0..args.len() {
+            if args[i] == "--mcp-config" || args[i] == "--settings" { found.push("${args[i]}=${args[i + 1]}") }
+        }
+        // What the CLI would read behind each placeholder.
+        let values: Vec<str> = []
+        if args.len() > 1 && args[0] == "--mcp-config" {
+            for part in args[1].split("$${") {
+                let key = part.split("}")[0].clone()
+                if key.starts_with("TAROCCO_MCP_") { values.push(std.sys.Env.var(key) ?? "?") }
+            }
+        }
+        text("m0", "${std.text.join(found, "\n")}\nvalues=${std.text.join(values, ";")}")
+        done("0.6")
+    } else if name == "servers" {
+        say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-2222-3333-4444-555555555555\",\"tools\":[\"Bash\",\"mcp__my_srv__look\",\"mcp__my_srv__change\"],\"mcp_servers\":[{\"name\":\"my.srv\",\"status\":\"connected\"},{\"name\":\"slow\",\"status\":\"pending\"},{\"name\":\"down\",\"status\":\"failed\"}],\"mcp_server_errors\":[{\"name\":\"bad\\u001b\",\"type\":\"invalid_config\",\"message\":\"SECRET-42\"}]}")
+        done("0.6")
+    } else if name == "mcp" {
+        ask("m2", "t-m2", "mcp__my_srv__change", "{\"q\":2}", "")
+        ask("m1", "t-m1", "mcp__my_srv__look", "{\"q\":1}", "")
+    } else if name == "again" {
+        ask("m3", "t-m3", "mcp__my_srv__look", "{\"q\":3}", "")
+    } else if name == "boom" {
+        failed("error_during_execution", "token tok-éè-SECRET refused")
+    } else if name == "args" {
         text("m0", "${std.text.join(args, " ")} |cc=${std.sys.Env.var("CLAUDECODE") ?? "-"}|cwd=${std.sys.Fs.resolve(".") ?? "?"}")
         done("0.1")
     } else if name == "hello" {
@@ -138,7 +166,7 @@ fn scenario(name: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.s
         done("0.9")
     } else if name == "noisy" {
         for i in 0..20000 { std.sys.Stdio.eprintln("noise noise noise noise noise noise noise noise") }
-        delta("text_delta", "text", "calm")
+        delta("text_delta", "text", "quiet")
         done("1.0")
     } else if name == "odd" {
         say("warning: not json")
@@ -207,6 +235,9 @@ fn answer(line: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys
             let subtype = body.str_or("subtype", "")?
             if subtype == "set_permission_mode" && body.str_or("mode", "")? == "plan" {
                 say("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"no\"}}")
+            } else if subtype == "mcp_status" {
+                let servers = "[{\"name\":\"my.srv\",\"status\":\"connected\",\"tools\":[{\"name\":\"look\",\"annotations\":{\"readOnly\":true}},{\"name\":\"change\",\"annotations\":{}}]},{\"name\":\"slow\",\"status\":\"connected\",\"tools\":[]}]"
+                say("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{\"mcpServers\":$servers}}}")
             } else {
                 say("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{}}}")
             }
@@ -214,7 +245,7 @@ fn answer(line: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys
                 say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"11111111-2222-3333-4444-555555555555\"}")
             } else if subtype == "interrupt" {
                 failed("error_during_execution", "interrupted")
-            } else if subtype != "set_permission_mode" || body.str_or("mode", "")? != "plan" {
+            } else if subtype != "mcp_status" && (subtype != "set_permission_mode" || body.str_or("mode", "")? != "plan") {
                 text("set", line)
             }
         } else if kind == "control_response" {
@@ -223,11 +254,11 @@ fn answer(line: str, args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys
             text("echo-$id", line)
             if id == "p1" {
                 let allowed = line.contains("\"behavior\":\"allow\"")
-                tool_result("t1", if allowed { "false" } else { "true" }, if allowed { "\"done\"" } else { "\"refused\"" }, "")
+                tool_result("t1", if allowed { "false" } else { "true" }, if allowed { "\"done\"" } else { "\"denied\"" }, "")
             }
             if id == "p5" { tool_result("t7", "false", "\"approved\"", "") }
             // Of the Plan requests, only the read ends the turn.
-            if !id.starts_with("w") || id == "w3" { done("0.6") }
+            if !(id.starts_with("w") || id.starts_with("m")) || id == "w3" || id == "m1" || id == "m3" { done("0.6") }
         }
     }
 }

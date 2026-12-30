@@ -1,0 +1,246 @@
+// `{"mcpServers": {...}}` in and out, the project file, fingerprints and `${VAR}`.
+namespace servers
+
+priv const MAX_CONFIG: u64 = 262_144
+priv const MAX_SERVERS: u64 = 50
+priv const MAX_ITEMS: u64 = 256
+
+priv struct BadConfig {}
+
+fn quoted(s: str) -> str { std.json.encode(s.clone()) }
+
+/// No control character at all.
+fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Line breaks and tabs are allowed in arguments and values.
+fn harmless(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\n' && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+priv fn pairs(c: std.json.Cursor, header: bool) -> Vec<contract.Pair> fails { std.json.Bad, servers.BadConfig } {
+    let out: Vec<contract.Pair> = []
+    let seen: Vec<str> = []
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let name = std.json.key_str(f.key_raw)?
+        let value = f.value.as_str()?
+        let folded = std.text.lower(name)
+        let bad_name = name.is_empty() || !printable(name) || name.contains("=") || (header && (name.contains(":") || name.contains(" ")))
+        let bad_value = if header { !printable(value) } else { !harmless(value) }
+        if bad_name || bad_value || seen.contains(folded) || out.len() >= MAX_ITEMS { fail servers.BadConfig {} }
+        seen.push(folded)
+        out.push(contract.Pair { name, value })
+    }
+    out
+}
+
+priv fn server_of(name: str, c: std.json.Cursor, scope: contract.Scope) -> contract.Server fails { std.json.Bad, servers.BadConfig } {
+    if name.trim() == "" || name.len() > 64 || !printable(name) { fail servers.BadConfig {} }
+    let enabled = !c.bool_or("disabled", false)? && c.bool_or("enabled", true)?
+    let link = if c.get_field("url")? is .Some(u) {
+        let url = u.as_str()?
+        if url == "" || !printable(url) || c.get_field("command")?.is_some() { fail servers.BadConfig {} }
+        let headers: Vec<contract.Pair> = []
+        if c.get_field("headers")? is .Some(h) { headers = pairs(h, true)? }
+        contract.Link.Http { url, headers }
+    } else {
+        let command = c.field("command")?.as_str()?
+        if command == "" || !printable(command) { fail servers.BadConfig {} }
+        let args: Vec<str> = []
+        if c.get_field("args")? is .Some(a) {
+            let it = a
+            while it.next_elem()? is .Some(e) {
+                let arg = e.as_str()?
+                if !harmless(arg) || args.len() >= MAX_ITEMS { fail servers.BadConfig {} }
+                args.push(arg)
+            }
+        }
+        let env: Vec<contract.Pair> = []
+        if c.get_field("env")? is .Some(e) { env = pairs(e, false)? }
+        contract.Link.Stdio { command, args, env }
+    }
+    contract.Server { name: name.clone(), link, enabled, scope }
+}
+
+/// `.None` when the text is not a `{"mcpServers": {...}}` object whose every entry is usable, so
+/// that nothing is ever dropped silently. Empty text is an empty list.
+pub fn parse(text: str, scope: contract.Scope) -> Option<Vec<contract.Server>> {
+    if text.trim() == "" { return .Some([]) }
+    if text.len() > MAX_CONFIG { return .None }
+    try {
+        // The whole text must be one JSON value: the cursor alone stops where it has what it needs.
+        let _ = mcp.JsonObject.parse(text.clone())?
+        let list: Vec<contract.Server> = []
+        let seen: Vec<str> = []
+        let it = std.json.Cursor.new(std.bytes.of_str(text)).field("mcpServers")?
+        while it.next_field()? is .Some(f) {
+            let name = std.json.key_str(f.key_raw)?
+            if seen.contains(name) || list.len() >= MAX_SERVERS { fail servers.BadConfig {} }
+            seen.push(name.clone())
+            list.push(server_of(name, f.value, scope)?)
+        }
+        .Some(list)
+    } catch { _ => .None }
+}
+
+priv fn object_of(list: Vec<contract.Pair>) -> str {
+    let parts: Vec<str> = []
+    for p in list { parts.push("${quoted(p.name)}:${quoted(p.value)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn array_of(list: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in list { parts.push(quoted(s)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn link_json(link: contract.Link) -> str {
+    match link {
+        .Stdio { command, args, env } => "\"type\":\"stdio\",\"command\":${quoted(command)},\"args\":${array_of(args)},\"env\":${object_of(env)}"
+        .Http { url, headers } => "\"type\":\"http\",\"url\":${quoted(url)},\"headers\":${object_of(headers)}"
+    }
+}
+
+/// The values are written as they are, secrets included: only for the encrypted file.
+pub fn render(list: Vec<contract.Server>) -> str {
+    let parts: Vec<str> = []
+    for s in list {
+        let off = if s.enabled { "" } else { ",\"disabled\":true" }
+        parts.push("${quoted(s.name)}:{${link_json(s.link)}$off}")
+    }
+    "{\"mcpServers\":{${std.text.join(parts, ",")}}}"
+}
+
+/// The servers of `<cwd>/.mcp.json`; none when the file is absent, too big or unreadable.
+pub fn project(cwd: str) -> Vec<contract.Server> needs { std.sys.Fs } {
+    let path = "$cwd\\.mcp.json"
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if !(info.kind is .File) || info.len > MAX_CONFIG { [] } else { servers.parse(std.sys.Fs.read_text(path)?, .Project) ?? [] }
+    } catch { _ => [] }
+}
+
+/// What the user approves: the folder and every part of the definition, before `${VAR}`.
+pub fn fingerprint(cwd: str, server: contract.Server) -> str {
+    let folder = std.text.lower(cwd.replace("/", "\\"))
+    while folder.ends_with("\\") { folder = folder[0..folder.len() - 1].clone() }
+    let whole = "[${quoted(folder)},${quoted(server.name)},{${link_json(server.link)}}]"
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(whole)), .UrlNoPad)
+}
+
+priv struct Var { name: str, fallback: Option<str>, end: u64 }
+
+priv fn name_byte(b: u8, first: bool) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (!first && b >= '0' && b <= '9')
+}
+
+/// The `${NAME}` or `${NAME:-fallback}` starting at byte `at`, if one does.
+priv fn var_at(s: str, at: u64) -> Option<servers.Var> {
+    if at + 2 >= s.len() || s.byte(at) != '$' || s.byte(at + 1) != '{' { return .None }
+    let i = at + 2
+    while i < s.len() && name_byte(s.byte(i), i == at + 2) { i += 1 }
+    if i == at + 2 || i >= s.len() { return .None }
+    let name: str = s[at + 2..i].clone()
+    if s.byte(i) == '}' { return .Some(Var { name, fallback: .None, end: i + 1 }) }
+    if i + 1 >= s.len() || s.byte(i) != ':' || s.byte(i + 1) != '-' { return .None }
+    let close = i + 2
+    while close < s.len() && s.byte(close) != '}' { close += 1 }
+    if close >= s.len() { return .None }
+    .Some(Var { name, fallback: .Some(s[i + 2..close].clone()), end: close + 1 })
+}
+
+/// Every text of a definition where `${VAR}` counts.
+priv fn texts(server: contract.Server) -> Vec<str> {
+    let out: Vec<str> = []
+    match server.link {
+        .Stdio { command, args, env } => {
+            out.push(command.clone())
+            for a in args { out.push(a.clone()) }
+            for p in env { out.push(p.value.clone()) }
+        }
+        .Http { url, headers } => {
+            out.push(url.clone())
+            for p in headers { out.push(p.value.clone()) }
+        }
+    }
+    out
+}
+
+/// The names the definition reads from the environment, in order, once each.
+pub fn variables(server: contract.Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in texts(server) {
+        for i in 0..s.len() {
+            if var_at(s, i) is .Some(v) {
+                if !out.contains(v.name) { out.push(v.name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The value of `name` in "NAME=value" lines, ignoring case, or "".
+priv fn env_get(env: Vec<str>, name: str) -> str {
+    let want = "${std.text.lower(name)}="
+    for e in env { if std.text.lower(e).starts_with(want) { return e[want.len()..e.len()].clone() } }
+    ""
+}
+
+/// One pass: what a value brings is never expanded again.
+priv fn fill(s: str, env: Vec<str>) -> str fails { servers.BadConfig } {
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if var_at(s, i) is .Some(v) {
+            out.push(s[done..i])
+            let value = env_get(env, v.name)
+            if value != "" {
+                out.push(value)
+            } else if v.fallback is .Some(x) {
+                out.push(x)
+            } else {
+                fail servers.BadConfig {}
+            }
+            i = v.end
+            done = v.end
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[done..s.len()])
+    out
+}
+
+priv fn fill_pairs(list: Vec<contract.Pair>, env: Vec<str>) -> Vec<contract.Pair> fails { servers.BadConfig } {
+    let out: Vec<contract.Pair> = []
+    for p in list { out.push(contract.Pair { name: p.name.clone(), value: fill(p.value, env)? }) }
+    out
+}
+
+/// The definition with `${VAR}` and `${VAR:-x}` replaced; `.None` when a variable without a
+/// fallback is unset or empty.
+pub fn expand(server: contract.Server, env: Vec<str>) -> Option<contract.Server> {
+    try {
+        let link = match server.link {
+            .Stdio { command, args, env: own } => {
+                let filled: Vec<str> = []
+                for a in args { filled.push(fill(a, env)?) }
+                contract.Link.Stdio { command: fill(command, env)?, args: filled, env: fill_pairs(own, env)? }
+            }
+            .Http { url, headers } => contract.Link.Http { url: fill(url, env)?, headers: fill_pairs(headers, env)? }
+        }
+        .Some(contract.Server { name: server.name.clone(), link, enabled: server.enabled, scope: server.scope })
+    } catch { _ => .None }
+}

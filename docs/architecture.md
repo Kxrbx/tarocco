@@ -5,8 +5,11 @@ Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread
 | Package (`src/`) | Role |
 |---|---|
 | `contract` | types shared by the engines and the window |
-| `llm` | WinHTTP by FFI, SSE, OpenAI Chat Completions, tool loop: OpenCode Go and Open Gateway |
-| `claude` | drives the user's official `claude.exe` (stream-json) |
+| `net` | WinHTTP by FFI and SSE framing, shared by the engines and MCP HTTP |
+| `servers` | MCP client: server definitions, `${VAR}` expansion, stdio and streamable HTTP, tools and calls |
+| `skills` | reads `SKILL.md` folders for the user and trusted projects, skill text and `/name` matching |
+| `llm` | OpenAI Chat Completions, tool loop, MCP tools and skills: OpenCode Go and Open Gateway |
+| `claude` | drives the user's official `claude.exe` (stream-json), passing approved servers and skills |
 | `tools` | tools for the HTTP providers, permission verdicts, git diff, saved data, DPAPI keys |
 | `blocks` | draws messages, markdown, code, tools, permission card, diff review; owns `blocks.Msg` |
 | `app` | window, state, sidebar, composer, popups, settings, wiring |
@@ -23,3 +26,4 @@ Native Windows app in Blood 0.0.26, one exe. Window: `pkg/ui` on the main thread
 - Tools resolve the real path (`..`, links, junctions, drive and UNC paths) before deciding. Inside the project: reads allowed; writes ask in Manual, are allowed in AcceptEdits, are denied in Plan. Outside it: always ask, reads too. `.git/` and `.env*`: always ask. Shell commands: ask, except in Plan where they are denied. Unknown tool or unreadable input: deny.
 - Claude: run the unmodified `claude.exe` with its own permission prompts. Never read its credentials, never capture its sign-in, never pass a bypass flag.
 - `OpenLink` opens only http and https. No shell string is ever built from model text except the command the user approved.
+- MCP: a project server runs only after the user approved its exact definition (command, arguments, variables, URL, headers, folder). Env values and headers never go in a log, an Event, an error text, a command line or a clear file; HTTPS is required except localhost; no header is sent across a redirect to another host.

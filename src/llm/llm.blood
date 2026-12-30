@@ -21,12 +21,20 @@ struct Engine {
     ids: Set<str>
     stop: bool
     quit: bool
+    /// MCP servers of this job and the skills the model may load or the user may call.
+    hub: servers.Hub
+    skills: Vec<contract.Skill>
 }
 
-fn engine_new(job: contract.Job) -> llm.Engine {
+fn provider_base(provider: contract.Provider, base_url: str) -> str {
     // OpenCode's key only ever goes to OpenCode.
-    let base: str = if job.provider is .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1" } else { job.base_url.trim() }
+    let base: str = if provider is .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1" } else { base_url.trim() }
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    base
+}
+
+fn engine_with(job: contract.Job, move hub: servers.Hub) -> llm.Engine {
+    let base = provider_base(job.provider, job.base_url.clone())
     let wire = history_messages(job.history)
     let ids: Set<str> = Set.new<str>()
     for m in job.history {
@@ -38,9 +46,13 @@ fn engine_new(job: contract.Job) -> llm.Engine {
         provider: job.provider, base, key: job.key.trim(), session: job.session.clone(), cwd: job.cwd.clone(),
         model: job.model.clone(), mode: job.mode, next_model: job.model.clone(), next_mode: job.mode,
         wire, queued: "", allowed: Set.new<str>(), ids, stop: false, quit: false,
+        hub, skills: job.skills.clone(),
     }
 }
 
+fn engine_new(job: contract.Job) -> llm.Engine {
+    engine_with(job, servers.empty())
+}
 fn engine_take(mut e: llm.Engine, move command: contract.Command) {
     match move command {
         .Send(text) => {
@@ -250,6 +262,7 @@ fn within(path: str, root: str) -> bool {
 
 /// The card's short explanation; `root` is the real project folder.
 fn ask_reason(name: str, root: str, target: str, outside: bool) -> str {
+    if name.starts_with("mcp__") { return "MCP server tool: its server may read files or run commands outside Tarocco's control." }
     if name == "shell" { return "This command may modify files or go outside the project." }
     if !outside { return "This action modifies a file in the project." }
     if within(target, root) { "Protected file: git, secrets, or settings." } else { "The target is outside the project." }
@@ -281,7 +294,12 @@ fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.
             other => engine_take(mut e, move other)
         }
         // A switch to a stricter mode takes back a card already on screen.
-        if tools.verdict(call.name, call.args, e.cwd, e.mode) is .Deny { break }
+        let denied = if call.name.starts_with("mcp__") {
+            e.mode == .Plan && !servers.read_only(e.hub, call.name.clone())
+        } else {
+            tools.verdict(call.name, call.args, e.cwd, e.mode) is .Deny
+        }
+        if denied { break }
     }
     emit(events, .AskCancelled(id))
     false
@@ -293,8 +311,10 @@ fn still_allowed(now: tools.Verdict, approved: bool) -> bool {
 }
 
 /// Runs one call under its verdict and returns the text the model gets back.
-fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { net.Http, std.sys.Fs, std.sys.Process } {
+fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { net.Http, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     engine_poll(mut e, cmds)
+    if call.name == "skill" { return run_skill_tool(mut e, cmds, events, call) }
+    if servers.owns(e.hub, call.name.clone()) { return run_mcp(mut e, cmds, events, call) }
     let go = false
     let approved = false
     let announced = false
@@ -356,17 +376,148 @@ fn run_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events:
     if done.output.is_empty() { "(no output)" } else { done.output.clone() }
 }
 
+// ---- MCP servers and skills ---------------------------------------------------------------
+
+priv const SKILL_SPEC: str = r#"{"type":"function","function":{"name":"skill","description":"Load the full instructions of a skill by its exact name, or read one of its files.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Skill name from the Skills list"},"file":{"type":"string","description":"Optional file path inside the skill folder"}},"required":["name"]}}}"#
+
+fn has_model_skills(list: Vec<contract.Skill>) -> bool {
+    for s in list { if s.by_model { return true } }
+    false
+}
+
+/// The built-in tools plus the MCP tools of the hub, and `skill` when there is a skill to load.
+fn all_specs(e: llm.Engine, mode: contract.Mode) -> str {
+    let mcp = servers.specs(e.hub, mode)
+    let extra = if has_model_skills(e.skills) {
+        if mcp.is_empty() { SKILL_SPEC.clone() } else { "${mcp},${SKILL_SPEC}" }
+    } else { mcp }
+    let base = tools.spec(mode)
+    if extra.is_empty() { return base }
+    "${base[0..base.len() - 1].clone()},$extra]"
+}
+
+/// Emits the MCP server state changes since the last call.
+fn service_events(mut e: llm.Engine, events: std.sync.Channel<contract.Event>) needs { std.sys.Process, std.sys.Clock, net.Http } {
+    let all = servers.events(mut e.hub)
+    for ev in move all { emit(events, move ev) }
+}
+
+/// What goes to the model for a typed message: `/name args` is replaced by the skill's text.
+fn outgoing(list: Vec<contract.Skill>, text: str) -> str needs { std.sys.Fs } {
+    let .Some(call) = skills.match_command(list.clone(), text.clone()) else { return text.clone() }
+    let .Some(body) = skills.body(list[call.index].clone(), call.args.clone()) else { return text.clone() }
+    body
+}
+
+priv fn failed_outcome(text: str) -> tools.Outcome { tools.Outcome { ok: false, output: text.clone(), diff: "" } }
+
+/// The `skill` tool: reads a skill the model may load, or one file inside its folder.
+fn run_skill(list: Vec<contract.Skill>, input: str) -> tools.Outcome needs { std.sys.Fs } {
+    let text = if input.trim().is_empty() { "{}" } else { input.clone() }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        let name = c.str_or("name", "")?
+        let rel = c.opt_str("file")? ?? ""
+        if name.is_empty() { return failed_outcome("Unreadable arguments: a skill name is required.") }
+        for s in list {
+            if !s.by_model || std.text.ascii_lower_str(s.name.clone()) != std.text.ascii_lower_str(name.clone()) { continue }
+            if !rel.is_empty() {
+                let .Some(found) = skills.file(s.clone(), rel.clone()) else {
+                    return failed_outcome("File not found in this skill, or outside its folder.")
+                }
+                return tools.Outcome { ok: true, output: found, diff: "" }
+            }
+            let .Some(body) = skills.body(s.clone(), "") else { return failed_outcome("This skill's SKILL.md cannot be read.") }
+            return tools.Outcome { ok: true, output: body, diff: "" }
+        }
+        failed_outcome("Unknown or unavailable skill. Use a name from the Skills list.")
+    } catch { _ => failed_outcome("Unreadable arguments: a JSON object with a skill name is expected.") }
+}
+
+fn run_skill_tool(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { std.sys.Fs } {
+    engine_poll(mut e, cmds)
+    emit(events, started(call, .Running))
+    let done = if e.stop {
+        failed_outcome("Not run: the user interrupted.")
+    } else {
+        run_skill(e.skills.clone(), call.args.clone())
+    }
+    emit(events, .ToolEnd { id: call.id.clone(), ok: done.ok, output: done.output.clone(), diff: done.diff.clone() })
+    if done.output.is_empty() { "(no output)" } else { done.output.clone() }
+}
+
+/// An MCP tool: always asked, except in Plan where only tools the server marks read-only are
+/// offered; "always" means this tool of this server for the session, never in Plan.
+fn run_mcp(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, call: llm.Call) -> str needs { std.sys.Process, std.sys.Clock, net.Http, std.sys.Fs } {
+    engine_poll(mut e, cmds)
+    let go = false
+    let announced = false
+    let refusal = "Not run: the user interrupted."
+    let forbidden = "Refused: this call is not allowed in the current mode."
+    if !e.stop {
+        if e.mode == .Plan && !servers.read_only(e.hub, call.name.clone()) {
+            refusal = forbidden
+        } else {
+            let key = if e.mode == .Plan { "" } else { "mcp ${call.name}" }
+            if !key.is_empty() && e.allowed.contains(key.clone()) {
+                go = true
+            } else {
+                emit(events, started(call.clone(), .Waiting))
+                announced = true
+                go = ask(mut e, cmds, events, call.clone(), key, "", false)
+                refusal = if e.stop {
+                    "Not run: the user interrupted."
+                } else if e.mode == .Plan && !servers.read_only(e.hub, call.name.clone()) {
+                    forbidden
+                } else {
+                    "Refused by the user. Do not retry it; ask or propose something else."
+                }
+            }
+        }
+    }
+    if !announced { emit(events, started(call.clone(), .Running)) }
+    if go && e.mode == .Plan && !servers.read_only(e.hub, call.name.clone()) {
+        go = false
+        refusal = forbidden
+    }
+    let done = if go {
+        let stop_now = false
+        let pending: Vec<contract.Command> = []
+        let result = servers.call(mut e.hub, call.name.clone(), call.args.clone()) {
+            while true {
+                match cmds.try_recv() {
+                    .Ok(c) => {
+                        if c is .Interrupt || c is .Shutdown { stop_now = true }
+                        pending.push(move c)
+                    }
+                    .Err(_) => break
+                }
+            }
+            stop_now
+        }
+        for command in move pending { engine_take(mut e, move command) }
+        service_events(mut e, events)
+        result
+    } else {
+        failed_outcome(refusal.clone())
+    }
+    emit(events, .ToolEnd { id: call.id.clone(), ok: done.ok, output: done.output.clone(), diff: done.diff.clone() })
+    if done.output.is_empty() { "(no output)" } else { done.output.clone() }
+}
 /// Send, stream, run the tools, send their results, until the model stops.
-fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { net.Http, std.sys.Fs, std.sys.Process } {
+fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, text: str) needs { net.Http, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     e.stop = false
-    e.wire.push(user_message(text))
+    e.wire.push(user_message(outgoing(e.skills.clone(), text)))
+    service_events(mut e, events)
     for step in 0..50u64 {
         engine_poll(mut e, cmds)
         if e.stop { break }
+        service_events(mut e, events)
         e.model = e.next_model.clone()
         e.mode = e.next_mode
-        let spec = tools.spec(e.mode)
-        let body = request_body(e.model, system_prompt(e.cwd, e.mode, spec), e.wire, spec)
+        let spec = all_specs(e, e.mode)
+        let skill_text = skills.prompt(e.skills.clone())
+        let body = request_body(e.model, system_prompt(e.cwd, e.mode, spec, skill_text), e.wire, spec)
         let reply = exchange(mut e, cmds, events, body)
         if reply.used { emit(events, .Usage { input: reply.input, output: reply.output, cost_usd: reply.cost }) }
         if e.stop || !reply.error.is_empty() {
@@ -399,8 +550,11 @@ fn turn(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std
 }
 
 /// Runs one thread until `Command.Shutdown` or until `cmds` closes. Blocking: the app forks it.
-pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { net.Http, std.sys.Fs, std.sys.Process } {
-    let e = engine_new(job)
+pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>) needs { net.Http, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let hub = servers.open(job.servers.clone(), job.cwd.clone(), [])
+    let e = engine_with(job, move hub)
+    let first = servers.events(mut e.hub)
+    for ev in move first { emit(events, move ev) }
     while !e.quit {
         if !e.queued.is_empty() {
             let text = e.queued.clone()
@@ -411,6 +565,7 @@ pub fn run(job: contract.Job, cmds: std.sync.Channel<contract.Command>, events: 
         let command = try { cmds.recv()? } catch { _ => break }
         engine_take(mut e, move command)
     }
+    servers.close(move e.hub)
 }
 
 /// The body of a successful GET, waiting at most about 20 s.

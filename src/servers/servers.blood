@@ -1,37 +1,698 @@
-/// MCP client. Stub: names and signatures are final.
+/// MCP client: the servers of one engine, their tools, and the calls to them. Speaks protocol
+/// 2026-07-28 and the handshake versions before it, over stdio and streamable HTTP.
 namespace servers
 
-pub fn parse(text: str, scope: contract.Scope) -> Option<Vec<contract.Server>> { .None }
-pub fn render(list: Vec<contract.Server>) -> str { "{\"mcpServers\":{}}" }
-pub fn project(cwd: str) -> Vec<contract.Server> needs { std.sys.Fs } { [] }
-pub fn fingerprint(cwd: str, server: contract.Server) -> str { "" }
-pub fn variables(server: contract.Server) -> Vec<str> { [] }
-pub fn expand(server: contract.Server, env: Vec<str>) -> Option<contract.Server> { .None }
+priv const MODERN: str = "2026-07-28"
+priv const META: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"Tarocco","version":"0.1.0"}}"#
+priv const HELLO: str = r#""protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Tarocco","version":"0.1.0"}"#
+priv const NEEDS_SIGN_IN: str = "This server requires a sign-in that Tarocco does not support yet."
+/// The process ended while being asked which protocol it speaks: some old servers do.
+priv const DIED_ON_PROBE: str = "probe"
+
+priv const PER_SERVER: u64 = 128
+priv const ALL_TOOLS: u64 = 512
+priv const SCHEMA_MAX: u64 = 16_384
+priv const SPECS_MAX: u64 = 200_000
+
+priv struct Limits {
+    start_ms: u64 = 60_000
+    /// Left to a server even when the start budget is spent waiting for another one.
+    grace_ms: u64 = 5_000
+    probe_ms: u64 = 10_000
+    list_ms: u64 = 30_000
+    call_ms: u64 = 300_000
+    bytes: u64 = 16_777_216
+}
 
 struct Conn {
-    child: Option<std.sys.IoChild>
+    name: str
+    state: contract.ServerState
+    error: str
+    /// Empty for HTTP, and once the server is gone.
+    child: Vec<std.sys.IoChild>
+    framer: Vec<mcp.LineFramer>
+    url: Option<net.Url>
+    headers: Vec<(str, str)>
+    session: str
+    /// The `MCP-Protocol-Version` header.
+    version: str
+    modern: bool
+    next_id: u64
+    /// Bytes written since the last response.
+    unanswered: u64
+    stale: bool
+    lists: bool
+    notifies: bool
+}
+
+/// A tool argument the server wants copied into an HTTP header (`x-mcp-header`).
+priv struct Mirror { header: str, path: Vec<str> }
+
+priv fn contains_str(list: Vec<str>, value: str) -> bool {
+    for x in list { if x == value { return true } }
+    false
+}
+
+struct Tool {
+    conn: u64
+    real: str
+    exposed: str
+    description: str
+    schema: str
+    read_only: bool
+    live: bool
+    mirrors: Vec<servers.Mirror>
 }
 
 pub struct Hub {
     priv conns: Vec<servers.Conn>
+    priv tools: Vec<servers.Tool>
+    priv notices: Vec<contract.Event>
+    priv secrets: Vec<str>
+    priv limits: servers.Limits
 }
 
-/// Starts every server of `list` (it expands `${VAR}` itself: do not call `expand` first).
-/// `env` is the process environment as "NAME=value".
+priv fn never() -> bool { false }
+
+priv fn new_conn(name: str) -> servers.Conn {
+    let framer = Vec.new_linear<mcp.LineFramer>()
+    try { framer.push_linear(mcp.LineFramer.new(4_194_304)?) } catch { _ => {} }
+    Conn {
+        name: clean(cut(name, 64)), state: .Starting, error: "", child: Vec.new_linear<std.sys.IoChild>(), framer,
+        url: .None, headers: [], session: "", version: "", modern: false, next_id: 0, unanswered: 0,
+        stale: false, lists: false, notifies: false,
+    }
+}
+
+// ---- messages -------------------------------------------------------------
+
+priv fn request(id: u64, method: str, modern: bool, members: str) -> str {
+    let meta = if modern { META } else { "" }
+    let comma = if meta != "" && members != "" { "," } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$meta$comma$members}}"
+}
+
+/// One request to one server. `also` is an older id whose late answer is accepted too.
+priv fn ask(mut conn: servers.Conn, method: str, name: str, extra: Vec<(str, str)>, members: str, also: u64, ms: u64, bytes_max: u64, stopped: () -> bool) -> servers.Reply needs { net.Http, std.sys.Clock } {
+    conn.next_id += 1
+    let id = conn.next_id
+    // A modern discovery carries its metadata although the era is not known yet.
+    let message = request(id, method, conn.modern || method == "server/discover", members)
+    let web = conn.url is .Some(_)
+    let reply = if web {
+        web_exchange(mut conn, id, method, name, extra, message, ms, bytes_max, stopped)
+    } else {
+        stdio_exchange(mut conn, id, also, message, ms, bytes_max, stopped)
+    }
+    let gave_up = reply is .Stopped || reply is .Late
+    // Over HTTP, closing the response is the cancellation in the modern protocol.
+    if gave_up && method != "initialize" && method != "server/discover" && !(web && conn.modern) {
+        let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}"
+        if web { let _ = web_exchange(mut conn, 0, "notifications/cancelled", "", [], cancel, 3_000, bytes_max, never) } else { let _ = send_line(mut conn, cancel) }
+    }
+    reply
+}
+
+/// Handles one message from a server; the id when it is a response.
+priv fn handle(mut conn: servers.Conn, message: str, mut pings: u64) -> Option<u64> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(message))
+        if c.get_field("method")? is .Some(m) {
+            let method = m.as_str()?
+            if c.get_field("id")? is .Some(i) {
+                // Only servers of the handshake era ask: we offer them nothing but `ping`.
+                let id = std.text.from_utf8_slice(i.raw()?)?
+                if pings < 20 && id.len() <= 100 {
+                    pings += 1
+                    let body = if method == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+                    let _ = send_line(mut conn, "{\"jsonrpc\":\"2.0\",\"id\":$id,$body}")
+                }
+            } else if method == "notifications/tools/list_changed" {
+                conn.stale = true
+            }
+            .None
+        } else {
+            .Some(c.field("id")?.as_u64()?)
+        }
+    } catch { _ => .None }
+}
+
+/// The JSON-RPC error code of a message, 0 when it is not an error.
+priv fn error_code(message: str) -> i64 {
+    try { std.json.Cursor.new(std.bytes.of_str(message)).field("error")?.field("code")?.as_i64()? } catch { _ => 0i64 }
+}
+
+/// The strings of the array at `outer.inner`.
+priv fn strings_at(message: str, outer: str, middle: str, inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(message)).field(outer)?
+        let holder = if middle == "" { c } else { c.field(middle)? }
+        let it = holder.field(inner)?
+        while out.len() < 32 && it.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    } catch { _ => {} }
+    out
+}
+
+priv fn read_capabilities(mut conn: servers.Conn, message: str) {
+    try {
+        let tools = std.json.Cursor.new(std.bytes.of_str(message)).field("result")?.field("capabilities")?.field("tools")?
+        conn.lists = true
+        conn.notifies = tools.bool_or("listChanged", false)?
+    } catch { _ => {} }
+}
+
+// ---- handshake ------------------------------------------------------------
+
+priv fn left(deadline: u64, grace_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ms = if now >= deadline { 0u64 } else { (deadline - now) / 1_000_000 }
+    if ms < grace_ms { grace_ms } else { ms }
+}
+
+priv fn http_trouble(status: u32) -> str {
+    if status == 401 { return NEEDS_SIGN_IN }
+    if status == 403 { return "The server refused access (HTTP 403)." }
+    if status >= 300 && status < 400 { return "The server redirects elsewhere: redirect refused (HTTP $status)." }
+    "HTTP error $status."
+}
+
+priv fn settle_modern(mut conn: servers.Conn, message: str) -> str {
+    conn.modern = true
+    conn.version = MODERN
+    read_capabilities(mut conn, message)
+    ""
+}
+
+/// "" once the server is ready to be asked for its tools, else why not.
+priv fn greet(mut conn: servers.Conn, probe: bool, limits: servers.Limits, deadline: u64) -> str needs { net.Http, std.sys.Clock } {
+    let web = conn.url is .Some(_)
+    // The id of a probe still unanswered: a slow modern server may answer it later.
+    let pending: u64 = 0
+    conn.modern = false
+    conn.version = ""
+    conn.session = ""
+    conn.lists = false
+    if probe {
+        let budget = left(deadline, limits.grace_ms)
+        let ms = if budget < limits.probe_ms { budget } else { limits.probe_ms }
+        if web {
+            conn.modern = true
+            conn.version = MODERN
+        }
+        let reply = ask(mut conn, "server/discover", "", [], "", 0, ms, limits.bytes, never)
+        conn.modern = false
+        conn.version = ""
+        match reply {
+            .Got(m) => {
+                if contains_str(strings_at(m, "result", "", "supportedVersions"), MODERN) { return settle_modern(mut conn, m) }
+                let code = error_code(m)
+                if code == -32020 || code == -32021 { return "The server refused the request (error $code)." }
+            }
+            .Status(status, body) => {
+                if status == 401 || status == 403 || (status >= 300 && status < 400) { return http_trouble(status) }
+                let code = error_code(body)
+                if code == -32020 || code == -32021 { return "The server refused the request (error $code)." }
+                if code == -32022 {
+                    let theirs = strings_at(body, "error", "data", "supported")
+                    let older = false
+                    for v in theirs { if v < MODERN { older = true } }
+                    if !older { return "This server speaks an MCP version that Tarocco does not know." }
+                }
+            }
+            .Late => pending = conn.next_id
+            .Lost(why) => return DIED_ON_PROBE
+            .Failed(why) => return why.clone()
+            .Stopped => return "Stopped."
+            .TooBig => return "The server is sending too much data."
+        }
+    }
+    let reply = ask(mut conn, "initialize", "", [], HELLO, pending, left(deadline, limits.grace_ms), limits.bytes, never)
+    match reply {
+        .Got(m) => {
+            if contains_str(strings_at(m, "result", "", "supportedVersions"), MODERN) { return settle_modern(mut conn, m) }
+            if error_code(m) != 0 { return "The server refused initialization (error ${error_code(m)})." }
+            let version = try { std.json.Cursor.new(std.bytes.of_str(m)).field("result")?.field("protocolVersion")?.as_str()? } catch { _ => "" }
+            let known = contains_str(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"], version)
+            if !known {
+                return "This server speaks an MCP version that Tarocco does not know."
+            }
+            if web { conn.version = version }
+            read_capabilities(mut conn, m)
+            let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+            if web {
+                let _ = web_exchange(mut conn, 0, "notifications/initialized", "", [], ready, left(deadline, limits.grace_ms), limits.bytes, never)
+            } else if !send_line(mut conn, ready) {
+                return "The server is no longer reading its messages."
+            }
+            ""
+        }
+        .Status(status, _) => if status == 404 || status == 405 {
+            "Address has no MCP server, or uses the old HTTP+SSE transport that Tarocco does not support (HTTP $status)."
+        } else {
+            http_trouble(status)
+        }
+        .Late => "The server did not answer in time at startup."
+        .Lost(why) => why.clone()
+        .Failed(why) => why.clone()
+        .Stopped => "Stopped."
+        .TooBig => "The server is sending too much data."
+    }
+}
+
+// ---- tools ----------------------------------------------------------------
+
+priv fn header_token(s: str) -> bool {
+    if s == "" || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The `x-mcp-header` annotations under `properties`; false when one makes the tool unusable.
+priv fn mirrors_in(schema: std.json.Cursor, path: Vec<str>, mut out: Vec<servers.Mirror>) -> bool fails { std.json.Bad } {
+    let .Some(properties) = schema.get_field("properties")? else { return true }
+    let it = properties
+    while it.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Object) { continue }
+        let here = path.clone()
+        here.push(std.json.key_str(f.key_raw)?)
+        if f.value.get_field("x-mcp-header")? is .Some(h) {
+            let header = if h.kind()? is .Str { h.as_str()? } else { "" }
+            let kind = if f.value.get_field("type")? is .Some(t) { if t.kind()? is .Str { t.as_str()? } else { "" } } else { "" }
+            if !header_token(header) || !contains_str(["string", "integer", "boolean"], kind) || out.len() >= 16 { return false }
+            for m in out { if std.text.lower(m.header) == std.text.lower(header) { return false } }
+            out.push(Mirror { header, path: here.clone() })
+        }
+        if here.len() < 8 && !mirrors_in(f.value, here, mut out)? { return false }
+    }
+    true
+}
+
+/// One entry of `tools/list`, or `.None` when it cannot be offered.
+priv fn listed(c: std.json.Cursor, conn: u64, web: bool) -> Option<servers.Tool> {
+    try {
+        let real = c.field("name")?.as_str()?
+        if real == "" || real.len() > 256 { return .None }
+        let description = if c.get_field("description")? is .Some(d) { if d.kind()? is .Str { d.as_str()? } else { "" } } else { "" }
+        let raw = std.text.from_utf8_slice(c.field("inputSchema")?.raw()?)?
+        if raw.len() > SCHEMA_MAX { return .None }
+        let _ = mcp.Schema.parse(raw.clone())?
+        let schema = std.text.from_utf8_slice(mcp.JsonObject.parse(raw.clone())?.as_bytes())?.clone()
+        let read_only = try { c.field("annotations")?.field("readOnlyHint")?.as_bool()? } catch { _ => false }
+        let mirrors: Vec<servers.Mirror> = []
+        if web && !mirrors_in(std.json.Cursor.new(std.bytes.of_str(schema)), [], mut mirrors)? { return .None }
+        .Some(Tool { conn, real, exposed: "", description: cut(clean(description), 1024), schema, read_only, live: true, mirrors })
+    } catch { _ => .None }
+}
+
+priv fn mirrored_value(c: std.json.Cursor, path: Vec<str>, at: u64) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    if at >= path.len() {
+        let value = match c.kind()? {
+            .Str => header_value(c.as_str()?)
+            .Number => std.text.from_utf8_slice(c.raw()?)?.clone()
+            .Bool => if c.as_bool()? { "true".clone() } else { "false".clone() }
+            _ => return .None
+        }
+        return .Some(value)
+    }
+    let next = c.field(path[at].clone())?
+    mirrored_value(next, path, at + 1)?
+}
+
+/// The arguments the tool wants mirrored into headers.
+priv fn mirrored(tool: servers.Tool, arguments: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in tool.mirrors {
+        try {
+            let root = std.json.Cursor.new(std.bytes.of_str(arguments))
+            if mirrored_value(root, m.path.clone(), 0)? is .Some(value) {
+                out.push(("Mcp-Param-${m.header}", value))
+            }
+        } catch { _ => {} }
+    }
+    out
+}
+
+/// Takes the new list of one server. A name once given keeps pointing at the same tool, so that an
+/// "always" permission never slides onto another one.
+priv fn register(mut hub: servers.Hub, index: u64, found: Vec<servers.Tool>) {
+    for i in 0..hub.tools.len() { if hub.tools[i].conn == index { hub.tools[i].live = false } }
+    let count: u64 = 0
+    for tool in found {
+        if count >= PER_SERVER { break }
+        let at: Option<u64> = .None
+        for i in 0..hub.tools.len() { if hub.tools[i].conn == index && hub.tools[i].real == tool.real { at = .Some(i) } }
+        let next = tool.clone()
+        if at is .Some(i) {
+            // Listed twice: a call by name could not tell them apart.
+            if hub.tools[i].live { continue }
+            next.exposed = hub.tools[i].exposed.clone()
+            hub.tools[i] = next
+        } else {
+            if hub.tools.len() >= ALL_TOOLS { break }
+            let taken: Vec<str> = []
+            for t in hub.tools { taken.push(t.exposed.clone()) }
+            next.exposed = expose(hub.conns[index].name, tool.real, taken)
+            hub.tools.push(next)
+        }
+        count += 1
+    }
+}
+
+priv fn live_count(hub: servers.Hub, index: u64) -> u64 {
+    let n: u64 = 0
+    for t in hub.tools { if t.conn == index && t.live { n += 1 } }
+    n
+}
+
+priv fn notice(mut hub: servers.Hub, index: u64) {
+    let event = contract.Event.Server {
+        name: hub.conns[index].name.clone(), state: hub.conns[index].state,
+        tools: live_count(hub, index), error: hub.conns[index].error.clone(),
+    }
+    hub.notices.push(event)
+}
+
+/// The server cannot be used any more.
+priv fn drop_server(mut hub: servers.Hub, index: u64, why: str) needs { std.sys.Process } {
+    hang_up(mut hub.conns[index].child)
+    hub.conns[index].state = .Failed
+    hub.conns[index].error = why.clone()
+    for i in 0..hub.tools.len() { if hub.tools[i].conn == index { hub.tools[i].live = false } }
+    notice(mut hub, index)
+}
+
+/// "" once every page of the list is registered.
+priv fn list_tools(mut hub: servers.Hub, index: u64) -> str needs { net.Http, std.sys.Clock } {
+    let found: Vec<servers.Tool> = []
+    let cursor = ""
+    let web = hub.conns[index].url is .Some(_)
+    for page in 0..20u64 {
+        if !hub.conns[index].lists { break }
+        let members = if cursor == "" { "" } else { "\"cursor\":${std.json.encode(cursor.clone())}" }
+        let reply = ask(mut hub.conns[index], "tools/list", "", [], members, 0, hub.limits.list_ms, hub.limits.bytes, never)
+        let .Got(m) = reply else {
+            return match reply {
+                .Status(status, _) => http_trouble(status)
+                .Lost(why) => why.clone()
+                .Failed(why) => why.clone()
+                .TooBig => "The tool list is too large."
+                _ => "The server did not provide its tool list in time."
+            }
+        }
+        cursor = ""
+        let read = try {
+            let result = std.json.Cursor.new(std.bytes.of_str(m)).field("result")?
+            let it = result.field("tools")?
+            while found.len() < ALL_TOOLS && it.next_elem()? is .Some(e) {
+                if listed(e, index, web) is .Some(tool) { found.push(tool) }
+            }
+            if result.opt_str("nextCursor")? is .Some(next) { cursor = next.clone() }
+            true
+        } catch { _ => false }
+        if !read { return "The server refused to list its tools." }
+        if cursor == "" || cursor.len() > 4096 { break }
+    }
+    register(mut hub, index, found)
+    ""
+}
+
+// ---- start ----------------------------------------------------------------
+
+/// The process of a stdio server; "" when it runs.
+priv fn launch(mut conn: servers.Conn, command: str, shown: str, args: Vec<str>, own: Vec<contract.Pair>, cwd: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let .Some(program) = resolve_program(command, cwd, env) else {
+        return "Command not found: ${cut(clean(shown), 200)}"
+    }
+    let lower = std.text.lower(program)
+    let cmd = std.sys.command(program)
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let .Some(line) = batch_line(program, args) else {
+            return "Arguments refused for a .cmd file: no quotes, %, !, or line breaks."
+        }
+        let root = env_get(env, "SystemRoot")
+        cmd = std.sys.Command.win_shell("${if root == "" { "C:\\Windows" } else { root.clone() }}\\System32\\cmd.exe", line)
+    } else {
+        for a in args { std.sys.arg(mut cmd, a) }
+    }
+    if cwd != "" { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(child_env(env, own))
+    // `own_group` puts the child in a job object that dies with this process, children included.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    try {
+        conn.child.push_linear(std.sys.spawn_io(cmd, options)?)
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "The server could not start: $kind"
+    }
+}
+
+/// Prepares one server: its process is started, or its address read.
+priv fn start(server: contract.Server, cwd: str, env: Vec<str>) -> servers.Conn needs { std.sys.Process, std.sys.Fs } {
+    let conn = new_conn(server.name)
+    let .Some(ready) = servers.expand(server, env) else {
+        let missing: Vec<str> = []
+        for name in servers.variables(server) { if env_get(env, name) == "" { missing.push(name.clone()) } }
+        conn.error = "Missing environment variables: ${std.text.join(missing, ", ")}"
+        conn.state = .Failed
+        return conn
+    }
+    match ready.link {
+        .Stdio { command, args, env: own } => {
+            let shown = match server.link { .Stdio { command: written, .. } => written.clone(), .Http { .. } => "" }
+            conn.error = launch(mut conn, command, shown, args, own, cwd, env)
+        }
+        .Http { url, headers } => {
+            conn.url = net.parse_url(url)
+            for p in headers { conn.headers.push((p.name.clone(), p.value.clone())) }
+            if conn.url is .None { conn.error = "Address refused: https is required except for this machine." }
+        }
+    }
+    if conn.error != "" { conn.state = .Failed }
+    conn
+}
+
+priv fn connect(mut hub: servers.Hub, index: u64, server: contract.Server, cwd: str, env: Vec<str>, deadline: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+    if hub.conns[index].state == .Failed {
+        notice(mut hub, index)
+        return
+    }
+    let why = greet(mut hub.conns[index], true, hub.limits, deadline)
+    if why == DIED_ON_PROBE && server.link is .Stdio {
+        hang_up(mut hub.conns[index].child)
+        let again = start(server, cwd, env)
+        let old = std.mem.replace(mut hub.conns[index], move again)
+        discard_conn(move old)
+        why = if hub.conns[index].error == "" { greet(mut hub.conns[index], false, hub.limits, deadline) } else { hub.conns[index].error.clone() }
+    } else if why == DIED_ON_PROBE {
+        why = "The connection to the server failed."
+    }
+    if why == "" { why = list_tools(mut hub, index) }
+    if why != "" {
+        drop_server(mut hub, index, why)
+        return
+    }
+    let conn_modern_stdio = hub.conns[index].modern && hub.conns[index].url is .None
+    if conn_modern_stdio && hub.conns[index].notifies {
+        // Modern servers only announce changes to who subscribes; the answer never comes.
+        hub.conns[index].next_id += 1
+        let _ = send_line(mut hub.conns[index], request(hub.conns[index].next_id, "subscriptions/listen", true, "\"notifications\":{\"toolsListChanged\":true}"))
+    }
+    hub.conns[index].state = .Ready
+    notice(mut hub, index)
+}
+
+priv fn discard_conn(move conn: servers.Conn) needs { std.sys.Process } {
+    let Conn { child, framer, .. } = move conn
+    child.drain_with({ move c => c.abort() })
+    framer.drain_with({ move f => let _ = move f })
+}
+
+priv fn open_with(list: Vec<contract.Server>, cwd: str, env: Vec<str>, limits: servers.Limits) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
+    let around = if env.is_empty() { read_environment() } else { env.clone() }
+    let own = servers.Limits { start_ms: limits.start_ms, grace_ms: limits.grace_ms, probe_ms: limits.probe_ms, list_ms: limits.list_ms, call_ms: limits.call_ms, bytes: limits.bytes }
+    let hub = Hub { conns: Vec.new_linear<servers.Conn>(), tools: [], notices: [], secrets: [], limits: own }
+    let wanted: Vec<contract.Server> = []
+    for s in list { if s.enabled { wanted.push(s.clone()) } }
+    let deadline = std.sys.Clock.now() + limits.start_ms * 1_000_000
+    // Every process first, so that they boot side by side.
+    for s in wanted {
+        for secret in secrets_of(s, around) { hub.secrets.push(secret.clone()) }
+        hub.conns.push_linear(start(s, cwd, around))
+    }
+    for i in 0..wanted.len() { connect(mut hub, i, wanted[i], cwd, around, deadline) }
+    hub
+}
+
+/// A hub with no server, for an engine before its servers are opened.
+pub fn empty() -> servers.Hub {
+    Hub { conns: Vec.new_linear<servers.Conn>(), tools: [], notices: [], secrets: [], limits: Limits {} }
+}
+
+/// Starts every enabled server of `list` and waits for its tools. It expands `${VAR}` itself: do
+/// not call `expand` first. `env` is the environment as "NAME=value"; empty means this process's.
 pub fn open(list: Vec<contract.Server>, cwd: str, env: Vec<str>) -> servers.Hub needs { std.sys.Process, std.sys.Fs, std.sys.Clock, net.Http } {
-    Hub { conns: Vec.new_linear<servers.Conn>() }
+    open_with(list, cwd, env, Limits {})
 }
-pub fn specs(hub: servers.Hub, mode: contract.Mode) -> str { "" }
-pub fn owns(hub: servers.Hub, tool: str) -> bool { false }
-pub fn read_only(hub: servers.Hub, tool: str) -> bool { false }
+
+/// The OpenAI function objects, joined by commas; "" when there is none. In Plan only the tools
+/// their server says are read-only.
+pub fn specs(hub: servers.Hub, mode: contract.Mode) -> str {
+    let out = ""
+    for t in hub.tools {
+        if !t.live || (mode == .Plan && !t.read_only) { continue }
+        let spec = "{\"type\":\"function\",\"function\":{\"name\":\"${t.exposed}\",\"description\":${std.json.encode(hide(t.description, hub.secrets))},\"parameters\":${t.schema}}}"
+        if out.len() + spec.len() > SPECS_MAX { continue }
+        if out != "" { out.push(",") }
+        out.push(spec)
+    }
+    out
+}
+
+priv fn find(hub: servers.Hub, tool: str) -> Option<u64> {
+    for i in 0..hub.tools.len() { if hub.tools[i].live && hub.tools[i].exposed == tool { return .Some(i) } }
+    .None
+}
+
+pub fn owns(hub: servers.Hub, tool: str) -> bool { find(hub, tool) is .Some(_) }
+
+/// What the server claims: it narrows what Plan offers, and never skips a question.
+pub fn read_only(hub: servers.Hub, tool: str) -> bool {
+    if find(hub, tool) is .Some(i) { hub.tools[i].read_only } else { false }
+}
+
+// ---- calls ----------------------------------------------------------------
+
+priv fn failure(text: str) -> tools.Outcome { tools.Outcome { ok: false, output: text.clone(), diff: "" } }
+
+/// The text of a `tools/call` answer; other kinds of content become one line.
+priv fn outcome_of(message: str) -> tools.Outcome {
+    let code = error_code(message)
+    if code != 0 {
+        let said = try { std.json.Cursor.new(std.bytes.of_str(message)).field("error")?.field("message")?.as_str()? } catch { _ => "" }
+        return failure("The MCP server returned error $code: ${cut(said, 2_000)}")
+    }
+    try {
+        let result = std.json.Cursor.new(std.bytes.of_str(message)).field("result")?
+        if (result.opt_str("resultType")? ?? "") == "input_required" {
+            return failure("This server asks for input that Tarocco does not support yet.")
+        }
+        let parts: Vec<str> = []
+        let worded = false
+        if result.get_field("content")? is .Some(content) {
+            let it = content
+            while parts.len() < 200 && it.next_elem()? is .Some(e) {
+                match e.opt_str("type")? ?? "" {
+                    "text" => {
+                        parts.push(e.str_or("text", "")?)
+                        worded = true
+                    }
+                    "image" => parts.push("[image not shown: ${cut(e.str_or("mimeType", "?")?, 80)}]")
+                    "audio" => parts.push("[audio not played: ${cut(e.str_or("mimeType", "?")?, 80)}]")
+                    "resource_link" => parts.push("[resource not read: ${cut(e.str_or("uri", "?")?, 500)}]")
+                    "resource" => parts.push("[attached resource not shown: ${cut(e.field("resource")?.str_or("uri", "?")?, 500)}]")
+                    _ => parts.push("[content not shown]")
+                }
+            }
+        }
+        // Structured results are normally also sent as text.
+        if !worded {
+            if result.get_field("structuredContent")? is .Some(s) { parts.push(std.text.from_utf8_slice(s.raw()?)?.clone()) }
+        }
+        let failed = result.bool_or("isError", false)?
+        tools.Outcome { ok: !failed, output: std.text.join(parts, "\n"), diff: "" }
+    } catch { _ => failure("Unreadable response from the MCP server.") }
+}
+
+priv fn run_call(mut hub: servers.Hub, at: u64, input: str, stopped: () -> bool) -> tools.Outcome needs { std.sys.Process, std.sys.Clock, net.Http } {
+    let index = hub.tools[at].conn
+    let written = if input.trim() == "" { "{}" } else { input.clone() }
+    let arguments = try { std.text.from_utf8_slice(mcp.JsonObject.parse(written)?.as_bytes())?.clone() } catch { _ => "" }
+    if arguments == "" { return failure("Unreadable arguments: a JSON object is expected.") }
+    let members = "\"name\":${std.json.encode(hub.tools[at].real.clone())},\"arguments\":$arguments"
+    let web = hub.conns[index].url is .Some(_)
+    // shortcut: larger arguments could block the pipe to a server that stopped reading; write from
+    // a second task if a real tool ever needs more.
+    if members.len() > (if web { 1_000_000u64 } else { 60_000u64 }) { return failure("Arguments too long for this MCP server (60 KB maximum).") }
+    let real = hub.tools[at].real.clone()
+    let headers = mirrored(hub.tools[at], arguments)
+    let reply = ask(mut hub.conns[index], "tools/call", real, headers, members, 0, hub.limits.call_ms, hub.limits.bytes, stopped)
+    // The server forgot the session: open another one, then ask once more.
+    if reply is .Status(404, _) && hub.conns[index].session != "" {
+        let deadline = std.sys.Clock.now() + hub.limits.list_ms * 1_000_000
+        if greet(mut hub.conns[index], false, hub.limits, deadline) == "" {
+            reply = ask(mut hub.conns[index], "tools/call", real, headers, members, 0, hub.limits.call_ms, hub.limits.bytes, stopped)
+        }
+    }
+    match reply {
+        .Got(m) => outcome_of(m)
+        .Status(status, body) => if error_code(body) != 0 { outcome_of(body) } else { failure(http_trouble(status)) }
+        .Stopped => failure("Stopped by the user: cancellation was sent to the MCP server.")
+        .Late => failure("The MCP server did not answer within ${hub.limits.call_ms / 1000} s: call abandoned.")
+        .TooBig => failure("Response too large from the MCP server.")
+        .Failed(why) => failure(why)
+        .Lost(why) => {
+            drop_server(mut hub, index, why)
+            failure(why)
+        }
+    }
+}
+
+/// `tool` is the name shown to the model, `input` its untrusted JSON arguments. The permission
+/// was asked by the caller. `stopped` is polled while waiting.
 pub fn call(mut hub: servers.Hub, tool: str, input: str, stopped: () -> bool) -> tools.Outcome needs { std.sys.Process, std.sys.Clock, net.Http } {
-    tools.Outcome { ok: false, output: "Unknown MCP tool.", diff: "" }
+    let .Some(at) = find(hub, tool) else { return failure("Unknown MCP tool, or its server is stopped.") }
+    let result = run_call(mut hub, at, input, stopped)
+    tools.Outcome { ok: result.ok, output: clip(hide(clean(result.output), hub.secrets)), diff: "" }
 }
-pub fn events(mut hub: servers.Hub) -> Vec<contract.Event> needs { std.sys.Process, std.sys.Clock, net.Http } { [] }
+
+/// What changed since the last call: states, and lists the servers said had changed. Also empties
+/// what idle servers wrote, so call it between turns.
+pub fn events(mut hub: servers.Hub) -> Vec<contract.Event> needs { std.sys.Process, std.sys.Clock, net.Http } {
+    for i in 0..hub.conns.len() {
+        if hub.conns[i].state != .Ready { continue }
+        if hub.conns[i].url is .None {
+            let pings: u64 = 0
+            for k in 0..32u64 {
+                let lines: Vec<str> = []
+                let step = pull(mut hub.conns[i], 0, mut lines)
+                for line in lines { let _ = handle(mut hub.conns[i], line, mut pings) }
+                if step.bytes == 0 { break }
+            }
+            if exited(mut hub.conns[i]) {
+                drop_server(mut hub, i, "The server stopped.")
+                continue
+            }
+        }
+        if hub.conns[i].stale {
+            hub.conns[i].stale = false
+            let why = list_tools(mut hub, i)
+            if why == "" { notice(mut hub, i) } else { drop_server(mut hub, i, why) }
+        }
+    }
+    let out = hub.notices.clone()
+    hub.notices = []
+    out
+}
+
+/// Ends every server: stdin is closed, then what is still running after two seconds is killed
+/// with its children.
 pub fn close(move hub: servers.Hub) needs { std.sys.Process, std.sys.Clock, net.Http } {
-    let Hub { conns } = move hub
-    conns.drain_with({ move c =>
-        let Conn { child } = move c
-        if move child is .Some(c) { c.abort() }
+    let Hub { conns, .. } = move hub
+    for i in 0..conns.len() {
+        if !conns[i].child.is_empty() { conns[i].child[0].close_stdin() }
+    }
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    conns.drain_with({ move conn =>
+        web_goodbye(conn)
+        if !conn.child.is_empty() {
+            let now = std.sys.Clock.now()
+            let _ = try conn.child[0].wait_within(if now >= deadline { 0u64 } else { deadline - now })
+        }
+        discard_conn(move conn)
     })
 }

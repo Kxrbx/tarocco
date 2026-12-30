@@ -11,6 +11,8 @@ A native Windows desktop app for coding agents, written in [Blood](https://blood
 - Threads grouped by project, with those waiting for your answer on top
 - Streamed answers, with the agent's work folded into one line you can open
 - Permission requests that show the command or the change, and three modes: manual, accept edits, plan
+- MCP servers (local stdio and remote HTTP), with project servers approved before they run and the same permission cards
+- Skills for the user and for each trusted project, listed with `/` in the composer and loadable by the model
 - Review of changes per file and per hunk, keep or revert
 - Light and dark themes, command palette, keyboard shortcuts
 - No web view: a single native executable
@@ -22,6 +24,8 @@ A native Windows desktop app for coding agents, written in [Blood](https://blood
 | Claude | Runs the official Claude Code program installed on your PC. You sign in there; Tarocco never sees your credentials |
 | OpenCode Go | Your own API key |
 | OpenGateway (opengateway.ai) | Your own API key, editable address |
+
+MCP servers and skills work with all three services.
 
 Keys are encrypted for your Windows account.
 

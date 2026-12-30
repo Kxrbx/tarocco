@@ -1,0 +1,114 @@
+// One request over a child's standard streams, without ever blocking for good.
+namespace servers
+
+/// The pipe to a child holds 64 KiB. Staying under it since the last answer, a write never blocks.
+priv const WRITE_ROOM: u64 = 65_000
+
+/// What became of one request.
+enum Reply {
+    /// The response message.
+    Got(str)
+    /// An HTTP status that is not a success, with its body.
+    Status(u32, str)
+    Stopped
+    Late
+    TooBig
+    /// This request failed, the server may still answer the next one.
+    Failed(str)
+    /// The server is gone.
+    Lost(str)
+}
+
+priv fn hang_up(mut children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    while !children.is_empty() {
+        try { children.pop_linear()?.abort() } catch { _ => {} }
+    }
+}
+
+/// False when the message could not be written without risking to block.
+priv fn send_line(mut conn: servers.Conn, message: str) -> bool {
+    let line = "$message\n"
+    if conn.child.is_empty() || conn.unanswered + line.len() > WRITE_ROOM { return false }
+    conn.unanswered += line.len()
+    try {
+        conn.child[0].write_all(std.bytes.of_str(line))?
+        true
+    } catch { _ => false }
+}
+
+priv struct Step { bytes: u64, over: bool, closed: bool }
+
+/// Reads stdout once, waiting at most `ns`, and empties stderr so the child never stalls on it.
+priv fn pull(mut conn: servers.Conn, ns: u64, mut lines: Vec<str>) -> servers.Step {
+    let step = Step { bytes: 0, over: false, closed: false }
+    if conn.child.is_empty() {
+        step.closed = true
+        return step
+    }
+    let chunk = std.bytes.Bytes.new()
+    try {
+        let n = conn.child[0].read_stdout_within(mut chunk, ns)?
+        if n == 0 { step.closed = true }
+    } catch {
+        std.sys.IoError { kind, .. } => if !(kind is .TimedOut) { step.closed = true }
+    }
+    // Kept by nobody: a server's own log may quote its secrets.
+    let sink = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        if (try { conn.child[0].read_stderr_within(mut sink, 0)? } catch { _ => 0u64 }) == 0 { break }
+        sink.clear()
+    }
+    step.bytes = chunk.len()
+    let line = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < chunk.len() {
+        match conn.framer[0].feed(chunk.view_of()[at..chunk.len()], mut line) {
+            .Line { consumed } => {
+                at += consumed
+                if try { std.text.from_utf8_slice(line.view_of())? } is .Ok(t) { lines.push(t.clone()) }
+            }
+            .TooLong { consumed } => {
+                at += consumed
+                step.over = true
+            }
+            .NeedMore => at = chunk.len()
+        }
+    }
+    step
+}
+
+priv fn exited(mut conn: servers.Conn) -> bool {
+    if conn.child.is_empty() { return true }
+    try { conn.child[0].try_wait()?.is_some() } catch { _ => true }
+}
+
+/// Writes `message` and reads until the answer to `id` (or to `also`, unless it is 0).
+priv fn stdio_exchange(mut conn: servers.Conn, id: u64, also: u64, message: str, ms: u64, bytes_max: u64, stopped: () -> bool) -> servers.Reply needs { std.sys.Clock } {
+    if !send_line(mut conn, message) { return .Lost("The server is no longer reading its messages.") }
+    let started = std.sys.Clock.now()
+    let received: u64 = 0
+    let pings: u64 = 0
+    while true {
+        let lines: Vec<str> = []
+        let step = pull(mut conn, 20_000_000, mut lines)
+        received += step.bytes
+        let answer: Option<str> = .None
+        for line in lines {
+            if handle(mut conn, line, mut pings) is .Some(got) {
+                if got == id || (also != 0 && got == also) { answer = .Some(line.clone()) }
+            }
+        }
+        if answer is .Some(a) {
+            conn.unanswered = 0
+            return .Got(a.clone())
+        }
+        if step.over { return .TooBig }
+        if step.closed { return .Lost("The server stopped.") }
+        if received > bytes_max { return .Lost("The server is sending too much data.") }
+        // A dead server can leave the pipe open through a process of its own.
+        if step.bytes == 0 && exited(mut conn) { return .Lost("The server stopped.") }
+        if stopped() { return .Stopped }
+        if std.sys.Clock.now() - started > ms * 1_000_000 { return .Late }
+    }
+    .Late
+}

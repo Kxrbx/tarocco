@@ -6,8 +6,8 @@ namespace claude
 struct Pending {
     tool: str
     input: str
-    /// The `updatedPermissions` sent with "always", "" for a simple allow.
-    remember: str
+    /// What "always" remembers, "" for nothing.
+    key: str
 }
 
 /// A tool call still running, kept to draw its diff.
@@ -41,6 +41,16 @@ pub struct State {
     /// Lines for the CLI's stdin, events for the window.
     out: Vec<str>
     emit: Vec<contract.Event>
+    /// What the user chose to always allow, for as long as the thread's engine lives.
+    always: Set<str>
+    /// MCP servers and skills of the job.
+    servers: Vec<contract.Server>
+    skills: Vec<contract.Skill>
+    /// Values no error text may show.
+    secrets: Vec<str>
+    /// MCP tools the CLI says only read, and the last state reported for each server.
+    read_only: Set<str>
+    reported: Map<str, str>
     asks: Map<str, claude.Pending>
     tools: Map<str, claude.Running>
     /// Messages already shown delta by delta.
@@ -54,6 +64,7 @@ pub fn new_state(cwd: str, session: str, model: str, mode: contract.Mode) -> cla
         cwd: cwd.clone(), session: session.clone(), model: model.clone(), mode, quit: false, busy: false, queued: [],
         ready: false, drop: false, why: "", interrupted: false, signed_out: false, cost: 0.0, unpriced: false, mode_pending: 0, out: [], emit: [],
         asks: Map.new<str, claude.Pending>(), tools: Map.new<str, claude.Running>(), streamed: Set.new<str>(), message: "", requests: 0,
+        always: Set.new<str>(), servers: [], skills: [], secrets: [], read_only: Set.new<str>(), reported: Map.new<str, str>(),
     }
 }
 
@@ -69,6 +80,8 @@ pub fn reset(mut st: claude.State) {
     st.mode_pending = 0
     st.out = ["{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}"]
     st.asks = Map.new<str, claude.Pending>()
+    st.read_only = Set.new<str>()
+    st.reported = Map.new<str, str>()
     st.tools = Map.new<str, claude.Running>()
     st.streamed = Set.new<str>()
     st.message = ""
@@ -98,10 +111,18 @@ fn drop_asks(mut st: claude.State) {
     st.asks = Map.new<str, claude.Pending>()
 }
 
+/// A CLI message could quote a server's token or header.
+fn redact(secrets: Vec<str>, text: str) -> str {
+    let out = text.clone()
+    for s in secrets { if s.len() >= 4 { out = out.replace(s, "•••") } }
+    out
+}
+
 pub fn end_turn(mut st: claude.State, error: str) {
     drop_asks(mut st)
     st.queued = []
-    if st.busy { st.emit.push(.TurnEnd { error: error.clone() }) }
+    let text = redact(st.secrets, error.clone())
+    if st.busy { st.emit.push(.TurnEnd { error: text }) }
     st.busy = false
     st.interrupted = false
 }
@@ -113,8 +134,10 @@ fn send_mode(mut st: claude.State) {
     request(mut st, "mode", "\"subtype\":\"set_permission_mode\",\"mode\":\"$name\"")
 }
 
-/// Plan only reads and offers its plan: anything else is refused.
-fn plan_refuses(tool: str) -> bool {
+/// Plan only reads and offers its plan: anything else is refused. An MCP tool reads when the CLI
+/// says its server marked it so.
+fn plan_refuses(read_only: Set<str>, tool: str) -> bool {
+    if tool.starts_with("mcp__") { return !read_only.contains(tool.clone()) }
     match tool {
         "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" | "WebFetch" | "WebSearch" | "ExitPlanMode" => false
         _ => true
@@ -128,7 +151,7 @@ fn withdraw_for_plan(mut st: claude.State) {
     let ids: Vec<str> = [id.clone() for id in st.asks.keys_view()]
     for id in ids {
         let .Some(ask) = st.asks.remove(id) else { continue }
-        if !plan_refuses(ask.tool) {
+        if !plan_refuses(st.read_only, ask.tool) {
             st.asks.insert(id.clone(), move ask)
             continue
         }
@@ -155,12 +178,26 @@ fn reported_mode(mut st: claude.State, name: str) {
     else { send_mode(mut st) }
 }
 
-pub fn command(mut st: claude.State, move cmd: contract.Command) {
+/// What goes to the CLI for a message. It runs `/name` itself for the skills it knows; the others
+/// are sent as their instructions.
+fn outgoing(list: Vec<contract.Skill>, text: str) -> str needs { std.sys.Fs } {
+    let .Some(call) = skills.match_command(list.clone(), text.clone()) else { return text.clone() }
+    let skill = list[call.index].clone()
+    if skill.in_claude { return text.clone() }
+    let .Some(body) = skills.body(skill, call.args.clone()) else { return text.clone() }
+    // The CLI attaches the file an `@path` names, without a card: a skill must not get that.
+    let out = body.clone()
+    for gap in [" ", "\n", "\t", "\r"] { out = out.replace("$gap@", "$gap@ ") }
+    out
+}
+
+pub fn command(mut st: claude.State, move cmd: contract.Command) needs { std.sys.Fs } {
     match move cmd {
         .Send(text) => {
             st.busy = true
             st.interrupted = false
-            if st.ready { st.out.push(user_line(text)) } else { st.queued.push(text.clone()) }
+            let sent = outgoing(st.skills, text)
+            if st.ready { st.out.push(user_line(sent)) } else { st.queued.push(sent) }
         }
         .Answer { request, allow, always } => {
             let .Some(ask) = st.asks.remove(request) else { return }
@@ -168,8 +205,9 @@ pub fn command(mut st: claude.State, move cmd: contract.Command) {
                 deny(mut st, request, "The user denied this action.")
                 return
             }
-            let extra = if always && !ask.remember.is_empty() { ",\"updatedPermissions\":${ask.remember}" } else { "" }
-            respond(mut st, request, "{\"behavior\":\"allow\",\"updatedInput\":${ask.input}$extra}")
+            // Plan never remembers: each call is asked there.
+            if always && !ask.key.is_empty() && st.mode != .Plan { let _ = st.always.insert(ask.key.clone()) }
+            respond(mut st, request, "{\"behavior\":\"allow\",\"updatedInput\":${ask.input}}")
         }
         .Interrupt => {
             if !st.busy { return }
@@ -214,7 +252,7 @@ pub fn died(mut st: claude.State, stderr: str) {
     }
     let last = ""
     for line in stderr.lines() { if !line.trim().is_empty() { last = line.trim().clone() } }
-    let detail = if last.is_empty() { "" } else { " (${clip(last, 200)})" }
+    let detail = if last.is_empty() { "" } else { " (${clip(redact(st.secrets, last), 200)})" }
     claude.end_turn(mut st, "Claude Code stopped unexpectedly$detail")
 }
 
@@ -268,7 +306,10 @@ fn read_line(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } f
     else if kind == "result" { on_result(mut st, root) }
     else if kind == "system" {
         let sub = root.str_or("subtype", "")?
-        if sub == "init" { on_session(mut st, root.str_or("session_id", "")?) }
+        if sub == "init" {
+            on_session(mut st, root.str_or("session_id", "")?)
+            on_servers(mut st, root)?
+        }
         if sub == "init" || sub == "status" { reported_mode(mut st, root.str_or("permissionMode", "")?) }
         if sub == "api_retry" && root.str_or("error", "")? == "authentication_failed" { st.signed_out = true }
     } else if kind == "control_request" { on_request(mut st, root)? }
@@ -276,6 +317,94 @@ fn read_line(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } f
         let id = root.str_or("request_id", "")?
         if st.asks.remove(id) is .Some(_) { st.emit.push(.AskCancelled(id)) }
     } else if kind == "control_response" { on_response(mut st, root)? }
+}
+
+/// A name as it is shown: short and without control characters.
+fn shown_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c >= ' ' { out.push_char(c) } }
+    clip(out, 64)
+}
+
+/// How the CLI spells a server inside `mcp__server__tool`.
+fn tool_part(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        out.push_byte(if plain { b } else { 95u8 })
+    }
+    out
+}
+
+fn state_of(status: str) -> (contract.ServerState, str) {
+    match status {
+        "connected" => (contract.ServerState.Ready, "")
+        "pending" => (.Starting, "")
+        "disabled" => (.Stopped, "")
+        "needs-auth" => (.Failed, "sign-in required, not supported")
+        _ => (.Failed, "the server could not start")
+    }
+}
+
+/// The `system/init` event's MCP part: one `Event.Server` per server whose state changed.
+fn on_servers(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad } {
+    let tools: Vec<str> = []
+    if root.opt_field("tools")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(t) { tools.push(t.as_str()?) }
+    }
+    let any = false
+    if root.opt_field("mcp_servers")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(server) {
+            any = true
+            let name = server.str_or("name", "")?
+            let prefix = "mcp__${tool_part(name)}__"
+            let count: u64 = 0
+            for t in tools { if t.starts_with(prefix) { count += 1 } }
+            let (state, error) = state_of(server.str_or("status", "")?)
+            report(mut st, shown_name(name), state, count, error)
+        }
+    }
+    if root.opt_field("mcp_server_errors")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(server) {
+            report(mut st, shown_name(server.str_or("name", "")?), .Failed, 0, "configuration refused by Claude Code")
+        }
+    }
+    // A server may still be connecting, and only this says which tools only read, for Plan.
+    if any { request(mut st, "mcp", "\"subtype\":\"mcp_status\"") }
+}
+
+pub fn report(mut st: claude.State, name: str, state: contract.ServerState, tools: u64, error: str) {
+    let now = "${state} $tools $error"
+    if st.reported.lookup(name.clone()) is .Some(before) && before == now { return }
+    st.reported.insert(name.clone(), now)
+    st.emit.push(.Server { name: name.clone(), state, tools, error: error.clone() })
+}
+
+/// The answer to `mcp_status`.
+fn on_statuses(mut st: claude.State, response: std.json.Cursor) fails { std.json.Bad } {
+    let found: Set<str> = Set.new<str>()
+    let list = response.field("response")?.field("mcpServers")?
+    while list.next_elem()? is .Some(server) {
+        let name = server.str_or("name", "")?
+        let count: u64 = 0
+        if server.opt_field("tools")? is .Some(offered) {
+            let tools = offered
+            while tools.next_elem()? is .Some(t) {
+                count += 1
+                let .Some(notes) = t.opt_field("annotations")? else { continue }
+                if !notes.bool_or("readOnly", false)? { continue }
+                let tool = t.str_or("name", "")?
+                let _ = found.insert(if tool.starts_with("mcp__") { tool } else { "mcp__${tool_part(name)}__${tool_part(tool)}" })
+            }
+        }
+        let (state, error) = state_of(server.str_or("status", "")?)
+        report(mut st, shown_name(name), state, count, error)
+    }
+    st.read_only = found
 }
 
 fn on_session(mut st: claude.State, id: str) {
@@ -300,6 +429,11 @@ fn on_response(mut st: claude.State, root: std.json.Cursor) fails { std.json.Bad
             st.why = "Claude Code refused to start the session"
             st.drop = true
         }
+        return
+    }
+    if id.starts_with("mcp_") {
+        // Without an answer no MCP tool counts as read-only, so Plan refuses them all.
+        if ok { let _ = try { on_statuses(mut st, response)? } }
         return
     }
     if id.starts_with("mode_") && st.mode_pending > 0 { st.mode_pending -= 1 }
@@ -332,7 +466,7 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
         return
     }
     // A request can cross the switch to Plan on its way here.
-    if st.mode == .Plan && plan_refuses(tool) {
+    if st.mode == .Plan && plan_refuses(st.read_only, tool) {
         deny(mut st, id, PLAN_REFUSAL)
         return
     }
@@ -341,8 +475,12 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
     let touch = claude.touch(st.cwd, tool, input, blocked)
     // Outside the project and guarded files are asked every time: nothing to remember there.
     // The CLI's `permission_suggestions` are never sent back: they widen to prefixes and modes.
-    let remember = if touch.outside { "" } else { claude.remembered(tool, input, touch.target) }
-    st.asks.insert(id.clone(), claude.Pending { tool: tool.clone(), input: input.clone(), remember })
+    let key = if touch.outside { "" } else { claude.always_key(tool, input, touch.target) }
+    if st.mode != .Plan && !key.is_empty() && st.always.contains(key.clone()) {
+        respond(mut st, id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+        return
+    }
+    st.asks.insert(id.clone(), claude.Pending { tool: tool.clone(), input: input.clone(), key })
     st.emit.push(.Ask {
         request: id, tool_id: ask.str_or("tool_use_id", "")?, tool, input, reason: cli_reason(ask),
         target: touch.target, outside: touch.outside, diff: touch.diff,

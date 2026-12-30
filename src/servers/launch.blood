@@ -1,0 +1,146 @@
+// From a definition to a process: which file runs, with what arguments and environment.
+namespace servers
+
+/// cmd.exe refuses longer lines.
+priv const CMD_LINE_MAX: u64 = 8000
+
+/// True when `path` is `base` or lies inside it.
+priv fn inside(path: str, base: str) -> bool {
+    let p = std.text.lower(path.replace("/", "\\"))
+    let f = std.text.lower(base.replace("/", "\\"))
+    while p.ends_with("\\") { p = p[0..p.len() - 1].clone() }
+    while f.ends_with("\\") { f = f[0..f.len() - 1].clone() }
+    !f.is_empty() && (p == f || p.starts_with("$f\\"))
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .File } catch { _ => false }
+}
+
+priv fn runnable(path: str) -> bool {
+    let p = std.text.lower(path)
+    p.ends_with(".exe") || p.ends_with(".com") || p.ends_with(".cmd") || p.ends_with(".bat")
+}
+
+priv fn has_extension(path: str) -> bool {
+    let dot = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '.' { dot = true }
+        if b == '\\' || b == '/' { dot = false }
+    }
+    dot
+}
+
+/// `base` as it is when it has an extension, else with each extension of PATHEXT: the extensionless
+/// `npx` shell script that sits next to `npx.cmd` is never picked.
+priv fn probe(base: str, extensions: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if has_extension(base) && is_file(base) { return if runnable(base) { .Some(base.clone()) } else { .None } }
+    for e in extensions {
+        let candidate = "$base$e"
+        if runnable(candidate) && is_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// The file `command` names. A bare name is looked up in PATH only, and never in the project or a
+/// relative entry; a name with a separator is taken from the project folder when it is relative.
+fn resolve_program(command: str, cwd: str, env: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let extensions: Vec<str> = []
+    let pathext = env_get(env, "PATHEXT")
+    for e in (if pathext == "" { ".COM;.EXE;.BAT;.CMD" } else { pathext.clone() }).split(";") {
+        if e.starts_with(".") { extensions.push(std.text.lower(e)) }
+    }
+    if command.contains("\\") || command.contains("/") {
+        let path = command.replace("/", "\\")
+        if std.path.is_fully_qualified_win(path) { return probe(path, extensions) }
+        // `C:name` and `\name` depend on the current drive: refused.
+        if path.starts_with("\\") || path.contains(":") { return .None }
+        return probe("$cwd\\$path", extensions)
+    }
+    if command.contains(":") { return .None }
+    let home = env_get(env, "USERPROFILE")
+    for dir in env_get(env, "PATH").split(";") {
+        let d = dir.replace("\"", "")
+        while d.ends_with("\\") { d = d[0..d.len() - 1].clone() }
+        if !std.path.is_fully_qualified_win(d) { continue }
+        // A project that holds the whole home folder must not hide the user's own tools.
+        if inside(d, cwd) && !(home != "" && inside(home, cwd)) { continue }
+        if probe("$d\\$command", extensions) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// One argument for a batch file, or `.None` when cmd.exe could read part of it as its own syntax.
+/// Inside quotes `& | < > ^ ( )` stay literal; `"` ends the quotes and `%` and `!` still expand.
+fn quote_for_cmd(arg: str) -> Option<str> {
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == '"' || b == '%' || b == '!' || b < 32 || b == 127 { return .None }
+    }
+    // The program behind the batch file reads `\"` as a quote: trailing backslashes are doubled.
+    let slashes = ""
+    let i = arg.len()
+    while i > 0 && arg.byte(i - 1) == '\\' {
+        slashes.push("\\")
+        i -= 1
+    }
+    .Some("\"$arg$slashes\"")
+}
+
+/// The raw text after `cmd /d /s /c`.
+fn batch_line(path: str, args: Vec<str>) -> Option<str> {
+    if path.contains("%") || path.contains("!") || path.contains("\"") { return .None }
+    let line = "\"$path\""
+    for a in args {
+        let q = quote_for_cmd(a)?
+        line.push(" $q")
+    }
+    if line.len() > CMD_LINE_MAX { return .None }
+    .Some(line)
+}
+
+/// The process environment plus the definition's own variables, which win.
+fn child_env(base: Vec<str>, own: Vec<contract.Pair>) -> Vec<str> {
+    let taken: Vec<str> = []
+    for p in own { taken.push(std.text.lower(p.name)) }
+    // cmd.exe would otherwise look for `node` and friends in the project folder first.
+    taken.push("nodefaultcurrentdirectoryinexepath")
+    let out: Vec<str> = []
+    for line in base {
+        if line.starts_with("=") || !line.contains("=") { continue }
+        let name = line[0..(try { line.find("=")? } catch { _ => 0u64 })].clone()
+        if !taken.contains(std.text.lower(name)) { out.push(line.clone()) }
+    }
+    for p in own { out.push("${p.name}=${p.value}") }
+    out.push("NoDefaultCurrentDirectoryInExePath=1")
+    out
+}
+
+/// This process's environment as "NAME=value". `std.sys.Env` cannot be used from an engine's
+/// thread, so `cmd` prints it (`/u`: in UTF-16).
+fn read_environment() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd.exe")
+    for a in ["/u", "/d", "/c", "set"] { std.sys.arg(mut cmd, a) }
+    let text = try {
+        let out = std.sys.run_bytes(cmd, 1_000_000)?
+        let units: Vec<u16> = []
+        let i: u64 = 0
+        while i + 1 < out.stdout.len() {
+            units.push(out.stdout[i].to_u16() | (out.stdout[i + 1].to_u16() << 8))
+            i += 2
+        }
+        std.sys.utf16_to_utf8(units)?
+    } catch { _ => "" }
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        // A line with no `=` is the rest of a value that holds a line break.
+        if !line.contains("=") && !lines.is_empty() {
+            let last = lines.len() - 1
+            lines[last] = "${lines[last]}\n$line"
+        } else if !line.is_empty() {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}

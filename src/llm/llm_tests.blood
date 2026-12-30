@@ -13,8 +13,8 @@ test "headers: injection refused, session only for OpenCode Go" {
 }
 
 test "OpenCode Go never takes a base URL from the thread" {
-    let e = engine_new(job_for("http://127.0.0.1:1/v1", .OpenCodeGo))
-    assert e.base == "https://opencode.ai/inference/go/openai/v1"
+    assert provider_base(.OpenCodeGo, "http://127.0.0.1:1/v1") == "https://opencode.ai/inference/go/openai/v1"
+    assert provider_base(.OpenGateway, "http://127.0.0.1:1/v1/") == "http://127.0.0.1:1/v1"
 }
 
 test "tool calls assembled from fragments" {
@@ -514,5 +514,137 @@ test "engine: a new engine never reuses the id of a card" {
         let second = drive([asks_for("shell", r#"{"command":"echo blood"}"#), done_answer()], false, "ids", false)?
         let id = first.log.split("[id:")[1].split("]")[0].clone()
         assert id.starts_with("ask-") && second.log.contains("[id:ask-") && !second.log.contains("[id:$id]")
+    }
+}
+
+// ---- MCP servers and skills ----
+
+test "skills: /name becomes instructions and the skill tool reads files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("llm_skills")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let dir = "$root\\skills\\review"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.write_text("$dir\\SKILL.md", "---\nname: review\ndescription: Checks code\n---\nReview $$ARGUMENTS carefully.\n")?
+        std.sys.write_text("$dir\\extra.txt", "extra body")?
+        let skill = contract.Skill { name: "review", description: "Checks code", dir: dir.clone(), scope: .User, by_model: true, by_user: true, in_claude: false }
+        let list: Vec<contract.Skill> = [skill.clone()]
+        assert outgoing(list.clone(), "plain") == "plain"
+        let text = outgoing(list.clone(), "/review now")
+        assert text.contains("Review now carefully.") && text.contains("Base directory")
+        assert outgoing(list.clone(), "/unknown x") == "/unknown x"
+        let full = run_skill(list.clone(), r#"{"name":"review"}"#)
+        assert full.ok && full.output.contains("Review ") && full.output.contains("carefully")
+        let one = run_skill(list.clone(), r#"{"name":"REVIEW","file":"extra.txt"}"#)
+        assert one.ok && one.output == "extra body"
+        let outside = run_skill(list.clone(), r#"{"name":"review","file":"../secret.txt"}"#)
+        assert !outside.ok
+        assert !run_skill(list.clone(), r#"{"name":"nope"}"#).ok
+        assert !run_skill(list.clone(), "not json").ok
+        let hidden = contract.Skill { name: "review", description: "Checks code", dir: dir.clone(), scope: .User, by_model: false, by_user: true, in_claude: false }
+        let hidden_list: Vec<contract.Skill> = [hidden.clone()]
+        assert !run_skill(hidden_list.clone(), r#"{"name":"review"}"#).ok
+        assert has_model_skills(list.clone()) && !has_model_skills(hidden_list.clone())
+    }
+}
+
+priv const FAKE_MCP: str = r#"$ErrorActionPreference = 'SilentlyContinue'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line.Trim() -eq '') { continue }
+  $msg = $null
+  try { $msg = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $msg.id) { continue }
+  if ($msg.method -eq 'initialize') {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ protocolVersion = '2025-11-25'; capabilities = @{ tools = @{ listChanged = $true } }; serverInfo = @{ name = 'fake'; version = '1' } } }
+  } elseif ($msg.method -eq 'tools/list') {
+    $tools = @(
+      @{ name = 'echo'; description = 'Echo text'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } } }; annotations = @{ readOnlyHint = $true } },
+      @{ name = 'write_thing'; description = 'Changes things'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } } }; annotations = @{ readOnlyHint = $false } }
+    )
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ tools = $tools } }
+  } elseif ($msg.method -eq 'tools/call') {
+    $text = ''
+    if ($null -ne $msg.params.arguments.text) { $text = [string]$msg.params.arguments.text }
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ content = @(@{ type = 'text'; text = ('echo:' + $text) }); isError = $false } }
+  } else {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; error = @{ code = -32601; message = 'Method not found' } }
+  }
+  $out = $resp | ConvertTo-Json -Compress -Depth 20
+  [Console]::Out.WriteLine($out)
+  [Console]::Out.Flush()
+}
+"#
+
+test "engine: an MCP tool asks, runs and returns, with skills in the prompt" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("llm_mcp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root\\fake_mcp.ps1", FAKE_MCP)?
+        std.sys.Fs.make_dir_all("$root\\skills\\review")?
+        std.sys.write_text("$root\\skills\\review\\SKILL.md", "---\nname: review\ndescription: Checks code\n---\nReview $$ARGUMENTS carefully.\n")?
+        let srv = contract.Server {
+            name: "my.srv",
+            link: .Stdio { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "$root\\fake_mcp.ps1"], env: [] },
+            enabled: true,
+            scope: .User,
+        }
+        let skill = contract.Skill { name: "review", description: "Checks code", dir: "$root\\skills\\review", scope: .User, by_model: true, by_user: true, in_claude: false }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let job = job_for("http://127.0.0.1:$port/v1", .OpenGateway)
+        job.cwd = root.clone()
+        job.servers = [srv]
+        job.skills = [skill]
+        let pick = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"mcp__my_srv__echo","arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        let script: Vec<llm.Mock> = [answer("200 OK", "", events_of([pick], true)), answer("200 OK", "", events_of([says("done"), stops()], true))]
+        let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move cmds)
+        let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let seen: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move seen)
+        let log = ""
+        let asks = ""
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { try { serve(listener, script, seen)? } catch { _ => {} } }
+            let engine = fork { run(job, cmds, events) }
+            cmds.send(.Send("hello"))
+            while true {
+                let got = events.recv_timeout(30_000_000_000)
+                let .Ok(event) = move got else { log.push("[timeout]"); break }
+                match move event {
+                    .Text(t) => log.push("[text:$t]")
+                    .ToolStart(call) => log.push("[start:${call.name}]")
+                    .ToolEnd { id, ok, output, diff } => log.push("[end:$ok $output]")
+                    .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+                        asks = "$tool|$input|$reason"
+                        cmds.send(.Answer { request, allow: true, always: false })
+                    }
+                    .Server { name, state, tools, error } => log.push("[server:$name:$tools:$error]")
+                    .TurnEnd { error } => {
+                        log.push("[turn:$error]")
+                        break
+                    }
+                    _ => {}
+                }
+            }
+            cmds.send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.cancel(move server)
+        }
+        while seen.try_recv() is .Ok(text) { requests.push(text) }
+        assert asks.starts_with("mcp__my_srv__echo|{\"text\":\"hi\"}|MCP server tool:")
+        assert log.contains("[server:my.srv:2:]")
+        assert log.contains("[start:mcp__my_srv__echo]") && log.contains("[end:true echo:hi]") && log.contains("[text:done]") && log.contains("[turn:]")
+        assert requests.len() == 2
+        assert requests[0].contains("Checks code")
+        assert requests[0].contains("mcp__my_srv__echo") && requests[0].contains("\"skill\"")
+        assert requests[1].contains("echo:hi")
     }
 }

@@ -665,8 +665,12 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
         _ => false
     }
     if s.engines[slot].stale > 0 {
-        if exited { s.engines[slot].stale -= 1 }
-        return out
+        if exited {
+            s.engines[slot].stale -= 1
+            return out
+        }
+        // A turn ending without EXITED comes from the engine started in this slot since.
+        if ev is .TurnEnd { s.engines[slot].stale = 0 } else { return out }
     }
     let thread = s.engines[slot].thread.clone()
     let .Some(i) = s.thread(thread) else { return out }

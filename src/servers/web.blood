@@ -1,0 +1,106 @@
+// One request over streamable HTTP: a POST answered by JSON or by an event stream.
+namespace servers
+
+priv const BODY_MAX: u64 = 4_194_304
+
+/// Headers the protocol sets: a definition cannot override them.
+priv fn reserved(name: str) -> bool {
+    let n = std.text.lower(name)
+    n.starts_with("mcp-") || n == "content-type" || n == "accept" || n == "host" || n == "content-length"
+}
+
+/// A header value as the specification wants it: as it is when it is plain ASCII, else base64.
+fn header_value(s: str) -> str {
+    let plain = s.trim() == s && !(s.starts_with("=?base64?") && s.ends_with("?="))
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b > 126 { plain = false }
+    }
+    if plain { return s.clone() }
+    "=?base64?${std.enc.base64_str(std.bytes.of_str(s), .Standard)}?="
+}
+
+priv fn request_headers(conn: servers.Conn, method: str, name: str, extra: Vec<(str, str)>) -> Option<str> {
+    let all: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+    for (n, v) in conn.headers { if !reserved(n) { all.push((n.clone(), v.clone())) } }
+    if conn.version != "" { all.push(("MCP-Protocol-Version", conn.version.clone())) }
+    if conn.session != "" { all.push(("Mcp-Session-Id", conn.session.clone())) }
+    if conn.modern {
+        all.push(("Mcp-Method", method.clone()))
+        if name != "" { all.push(("Mcp-Name", header_value(name))) }
+        for (n, v) in extra { all.push((n.clone(), v.clone())) }
+    }
+    net.header_block(all)
+}
+
+/// Sends `message` and waits for the response to `id`; `id` 0 is a notification.
+priv fn web_exchange(mut conn: servers.Conn, id: u64, method: str, name: str, extra: Vec<(str, str)>, message: str, ms: u64, bytes_max: u64, stopped: () -> bool) -> servers.Reply needs { net.Http, std.sys.Clock } {
+    let .Some(url) = conn.url else { return .Lost("Adresse illisible.") }
+    let .Some(headers) = request_headers(conn, method, name, extra) else { return .Failed("A header contains a forbidden character.") }
+    let h: u64 = 0
+    try { h = net.http_open(url, "POST", headers, message)? } catch {
+        net.NetError { code } => return .Failed("Cannot connect (error $code).")
+    }
+    defer net.Http.close(h)
+    let started = std.sys.Clock.now()
+    let status: u32 = 0
+    let streamed = false
+    let body = std.bytes.Bytes.new()
+    let sse = net.sse_new()
+    let chunk: Vec<u8> = Vec.filled(8192, 0)
+    let received: u64 = 0
+    let pings: u64 = 0
+    while true {
+        let step = net.Http.next(h, 50)
+        if stopped() { return .Stopped }
+        if std.sys.Clock.now() - started > ms * 1_000_000 { return .Late }
+        if step < 0 { return .Failed("The connection to the server failed (error ${net.net_code(step)}).") }
+        if step == 1 {
+            status = net.Http.status(h)
+            let kind = std.text.lower(net.header_of(h, "Content-Type"))
+            streamed = status < 300 && kind.contains("text/event-stream")
+            if method == "initialize" {
+                let session = net.header_of(h, "Mcp-Session-Id")
+                if session.len() <= 512 && printable(session) { conn.session = session }
+            }
+            if status >= 300 && status < 400 { return .Status(status, "") }
+            if id == 0 && status < 300 { return .Got("") }
+        } else if step == 2 {
+            let n = net.Http.take(h, mut chunk)
+            received += n
+            if received > bytes_max { return .TooBig }
+            if !streamed {
+                if body.len() + n > BODY_MAX { return .TooBig }
+                body.push_bytes(chunk.view_of()[0..n])
+                continue
+            }
+            let data: Vec<str> = []
+            if try { net.sse_feed(mut sse, chunk.view_of()[0..n], mut data)? } is .Err(_) { return .Failed("Unreadable response from the server.") }
+            for d in data {
+                if handle(mut conn, d, mut pings) is .Some(got) {
+                    if got == id { return .Got(d.clone()) }
+                }
+            }
+        } else if step == 3 {
+            let text = std.text.from_utf8_lossy(body.view_of())
+            if status >= 300 { return .Status(status, text) }
+            if !streamed && handle(mut conn, text, mut pings) is .Some(got) {
+                if got == id { return .Got(text) }
+            }
+            return .Failed("The server answered without the expected response.")
+        }
+    }
+    .Late
+}
+
+/// Ends a session of the handshake era; a server that forbids it answers 405, which is fine.
+priv fn web_goodbye(conn: servers.Conn) needs { net.Http } {
+    if conn.session == "" { return }
+    let .Some(url) = conn.url else { return }
+    let .Some(headers) = request_headers(conn, "", "", []) else { return }
+    try {
+        let h = net.http_open(url, "DELETE", headers, "")?
+        for i in 0..20u64 { if net.Http.next(h, 50) != 0 { break } }
+        net.Http.close(h)
+    } catch { _ => {} }
+}

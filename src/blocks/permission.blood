@@ -5,6 +5,7 @@ namespace blocks
 const PREVIEW: u64 = 20
 
 pub fn permission_title(tool: str) -> str {
+    if tool.starts_with("mcp__") { return "Use an MCP tool" }
     match act(tool) {
         .Command => "Run a command"
         .Write => "Write a file"
@@ -79,7 +80,8 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
         }
         v.col("t", ui.Box {}) { mut v =>
             say(mut v, "a", permission_title(ask.tool), p.fg, 14.5, ui.FACE_SEMIBOLD)
-            say(mut v, "b", "The agent is asking for your permission · ${one_line(ask.tool, 40)}", p.muted_fg, 12.0, ui.FACE_REGULAR)
+            let limit: u64 = if ask.tool.starts_with("mcp__") { 80 } else { 40 }
+            say(mut v, "b", "The agent is asking for your permission · ${one_line(ask.tool, limit)}", p.muted_fg, 12.0, ui.FACE_REGULAR)
         }
     }
     if ask.outside { warning(mut v, "w", p, "Touches a protected file or one outside the project") }
@@ -133,7 +135,8 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
         button(mut v, "no", "Deny", p, .Ghost, .Answer { request: ask.request.clone(), allow: false, always: false })
         // The engines ask again every time for an outside target; and a change that is not
         // shown whole is not one to approve in advance.
-        if !ask.outside && !cut { button(mut v, "always", "Always allow", p, .Outline, .Answer { request: ask.request.clone(), allow: true, always: true }) }
+        let always_label = if ask.tool.starts_with("mcp__") { "Always allow this tool" } else { "Always allow" }
+        if !ask.outside && !cut { button(mut v, "always", always_label, p, .Outline, .Answer { request: ask.request.clone(), allow: true, always: true }) }
         button(mut v, "yes", "Allow", p, .Ink, .Answer { request: ask.request.clone(), allow: true, always: false })
     }
 }

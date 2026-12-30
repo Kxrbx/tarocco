@@ -33,34 +33,20 @@ pub fn touch(cwd: str, tool: str, input: str, blocked: bool) -> claude.Touch nee
     claude.Touch { target, outside, diff }
 }
 
-/// What "always" remembers, as in the HTTP engine: this exact command or this exact file, for this
-/// session only. "" when the CLI's rule syntax would read it as more than that.
-pub fn remembered(tool: str, input: str, target: str) -> str needs { std.sys.Fs } {
-    let (name, content) = match tool {
-        "Bash" | "PowerShell" => {
-            let command = try { std.json.Cursor.new(std.bytes.of_str(input)).str_or("command", "")? } catch { _ => "" }
-            // `*` is a wildcard (and `:*` a prefix); control characters have no place in a rule.
-            for i in 0..command.len() {
-                if command.byte(i) < 32 || command.byte(i) == '*' { return "" }
-            }
-            if command.trim().is_empty() { return "" }
-            (tool.clone(), command)
-        }
-        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
-            // Path rules are gitignore patterns, and one naming a folder covers all it holds.
-            if target.len() < 4 || target.byte(1) != ':' { return "" }
-            for c in ["*", "?", "[", "]"] { if target.contains(c) { return "" } }
-            if (try { std.sys.Fs.stat(target)?.kind is .Dir } catch { _ => false }) { return "" }
-            // Edit rules govern every tool that writes; `C:\a` is spelled `//c/a`.
-            let path = "//${std.text.ascii_lower_str(target[0..1].clone())}${target[2..].clone().replace("\\", "/")}"
-            (if tool == "Read" { "Read" } else { "Edit" }, path)
-        }
-        _ => return ""
+/// What "Always allow" remembers, as in the HTTP engine: this exact command, this exact file,
+/// or this tool of this server. "" when there is nothing to remember. The engine keeps it and
+/// answers by itself: a rule inside the CLI would also apply after a switch to Plan.
+pub fn always_key(tool: str, input: str, target: str) -> str {
+    if tool.starts_with("mcp__") { return tool.clone() }
+    let what = match tool {
+        "Bash" | "PowerShell" => try { std.json.Cursor.new(std.bytes.of_str(input)).str_or("command", "")? } catch { _ => "" }
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => target.clone()
+        _ => ""
     }
-    "[{\"type\":\"addRules\",\"rules\":[{\"toolName\":${std.json.encode(name)},\"ruleContent\":${std.json.encode(content)}}],\"behavior\":\"allow\",\"destination\":\"session\"}]"
+    if what.is_empty() { "" } else { "$tool\n$what" }
 }
 
-priv const MAX_FILE: u64 = 1_048_576
+const MAX_FILE: u64 = 1_048_576
 
 /// What an edit or a write would change on disk. `tools.preview` draws it (and caps it) from the
 /// content the file would end up with.

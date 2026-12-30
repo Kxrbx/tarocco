@@ -1,0 +1,82 @@
+// Everything a server sends is untrusted: what may be shown, sent to a model, or used as a name.
+namespace servers
+
+priv const NAME_MAX: u64 = 64
+
+/// Control characters and the ones that reorder text are removed; line breaks and tabs stay.
+fn clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let hidden = (c < ' ' && c != '\n' && c != '\t') || (c >= '\u{7f}' && c <= '\u{9f}')
+            || (c >= '\u{202a}' && c <= '\u{202e}') || (c >= '\u{2066}' && c <= '\u{2069}')
+        if !hidden { out.push_char(c) }
+    }
+    out
+}
+
+/// At most `max` bytes, never cutting a character.
+fn cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end = max
+    while end > 0 && (s.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    s[0..end].clone()
+}
+
+/// The head and the tail of a long result.
+fn clip(s: str) -> str {
+    if s.len() <= 30_000 { return s.clone() }
+    let from = s.len() - 10_000
+    while (s.byte(from) & 0xc0) == 0x80 { from += 1 }
+    "${cut(s, 20_000)}\n[... result truncated ...]\n${s[from..]}"
+}
+
+priv fn name_part(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if ok { out.push_char(c) } else { out.push("_") }
+    }
+    out
+}
+
+/// `mcp__server__tool`, within `[A-Za-z0-9_-]`, 64 characters, and not in `taken`.
+fn expose(server: str, tool: str, taken: Vec<str>) -> str {
+    let base = "mcp__${name_part(server)}__${name_part(tool)}"
+    let name = cut(base, NAME_MAX)
+    let n: u64 = 1
+    while taken.contains(name) {
+        n += 1
+        let suffix = "_$n"
+        name = "${cut(base, NAME_MAX - suffix.len())}$suffix"
+    }
+    name
+}
+
+/// Values that must never come back out: headers, and whatever the environment brought in. Folders
+/// and addresses stay readable, results are full of them.
+fn secrets_of(server: contract.Server, env: Vec<str>) -> Vec<str> {
+    let values: Vec<str> = []
+    match server.link {
+        .Stdio { env: own, .. } => { for p in own { values.push(p.value.clone()) } }
+        .Http { headers, .. } => {
+            for p in headers {
+                values.push(p.value.clone())
+                // `Bearer x`: a server may echo the token alone.
+                for word in p.value.split(" ") { values.push(word.clone()) }
+            }
+        }
+    }
+    for name in servers.variables(server) { values.push(env_get(env, name)) }
+    let out: Vec<str> = []
+    for v in values {
+        let place = v.contains(":\\") || v.starts_with("http://") || v.starts_with("https://") || v.starts_with("/")
+        if v.len() >= 8 && !place && !out.contains(v) { out.push(v.clone()) }
+    }
+    out
+}
+
+fn hide(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for s in secrets { out = out.replace(s, "[secret]") }
+    out
+}

@@ -29,7 +29,7 @@ pub enum Rep {
     Confirm { cwd: str, file: str, hunk: u64, seen: str }
 }
 
-fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, demo: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, net.Http } {
+fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<contract.Command>, events: std.sync.Channel<contract.Event>, demo: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, net.Http, std.sys.Random, std.sys.Clock } {
     while true {
         let next = try jobs.recv()
         let .Ok(job) = move next else { break }
@@ -289,7 +289,7 @@ fn start_state(demo: bool, theme: str) -> app.State needs { app.Native, std.sys.
     s
 }
 
-fn launch(demo: bool, theme: str) -> u8 needs { app.Native, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, net.Http, tools.Dpapi } {
+fn launch(demo: bool, theme: str) -> u8 needs { app.Native, ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, net.Http, tools.Dpapi, std.sys.Random } {
     // Three lists rather than one struct per slot: a forked task may only borrow shareable
     // values, which a `linear struct` of channels is not.
     let jobs: Vec<std.sync.Channel<contract.Job>> = Vec.new_linear()

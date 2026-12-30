@@ -9,8 +9,10 @@
 
 ## To do
 
-- [ ] **MCP support**: connect Model Context Protocol servers (local and remote), choose them per project, with the same permission requests as the built-in tools
-- [ ] **Skills support**: find skills for the user and for the project, list them, run them from the composer with `/`, and load them only in trusted projects
+- [x] **MCP support**: connect Model Context Protocol servers (local and remote), choose them per project, with the same permission requests as the built-in tools
+- [x] **Skills support**: find skills for the user and for the project, list them, run them from the composer with `/`, and load them only in trusted projects
+
+Not supported yet for MCP: OAuth for remote servers, resources, prompts, sampling, elicitation, and the old HTTP+SSE transport.
 - [ ] Adjustable level of detail for the agent's work (full, summary, hidden)
 - [ ] Context and usage-limit meter
 - [ ] Git actions: commit, branch, push, pull request

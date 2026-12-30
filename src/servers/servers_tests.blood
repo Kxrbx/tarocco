@@ -1,0 +1,239 @@
+namespace servers
+
+priv fn stdio(name: str, command: str, args: Vec<str>, env: Vec<contract.Pair>) -> contract.Server {
+    contract.Server { name: name.clone(), link: .Stdio { command: command.clone(), args: args.clone(), env: env.clone() }, enabled: true, scope: .User }
+}
+
+priv fn pair(name: str, value: str) -> contract.Pair { contract.Pair { name: name.clone(), value: value.clone() } }
+
+test "config: parse, render and refuse what is not usable" {
+    let text = r#"{"mcpServers":{"local":{"command":"npx","args":["-y","@x/y"],"env":{"TOKEN":"a b"}},"web":{"type":"http","url":"https://example.test/mcp","headers":{"Authorization":"Bearer z"}},"off":{"command":"node","disabled":true}}}"#
+    let list = servers.parse(text, .User) ?? []
+    assert list.len() == 3 && list[0].name == "local" && list[2].enabled == false
+    match list[0].link {
+        .Stdio { command, args, env } => {
+            assert command == "npx" && args.len() == 2 && env.len() == 1 && env[0].name == "TOKEN" && env[0].value == "a b"
+        }
+        .Http { .. } => assert false
+    }
+    match list[1].link {
+        .Http { url, headers } => assert url == "https://example.test/mcp" && headers.len() == 1
+        .Stdio { .. } => assert false
+    }
+    let again = servers.parse(servers.render(list), .User) ?? []
+    assert again.len() == 3 && again[0].name == "local" && again[1].name == "web" && again[2].enabled == false
+    assert again[0].scope == .User
+    let project = servers.parse(text, .Project) ?? []
+    assert project[0].scope == .Project
+    assert servers.parse("", .User) is .Some(_)
+    assert servers.parse("{", .User) is .None
+    assert servers.parse(r#"{"mcpServers":{"x":{"url":"https://a","command":"b"}}}"#, .User) is .None
+    assert servers.parse(r#"{"mcpServers":{"x":{}}}"#, .User) is .None
+    assert servers.parse(r#"{"mcpServers":{"":{"command":"x"}}}"#, .User) is .None
+    assert servers.parse(r#"{"mcpServers":{"x":{"command":"c","env":{"A":"1","a":"2"}}}}"#, .User) is .None
+    assert servers.parse(r#"{"mcpServers":{"x":{"command":"c"},"x":{"command":"d"}}}"#, .User) is .None
+}
+
+test "variables and expand: one pass, fallbacks, missing variables" {
+    let raw = contract.Server {
+        name: "s",
+        link: .Stdio {
+            command: "$${BIN}",
+            args: ["--home", "$${HOME:-/tmp}", "$${BIN}"],
+            env: [servers.pair("TOKEN", "v-$${BIN}"), servers.pair("FALL", "$${NOPE:-fixed}")]
+        },
+        enabled: true,
+        scope: .User,
+    }
+    let names = servers.variables(raw)
+    assert names.len() == 3 && names[0] == "BIN" && names[1] == "HOME" && names[2] == "NOPE"
+    assert servers.expand(raw, ["HOME=C:\\h"]) is .None
+    let got = servers.expand(raw, ["BIN=node", "HOME=C:\\h", "NODE=bad"]) ?? raw
+    match got.link {
+        .Stdio { command, args, env } => {
+            assert command == "node" && args[0] == "--home" && args[1] == "C:\\h" && args[2] == "node"
+            assert env[0].value == "v-node" && env[1].value == "fixed"
+        }
+        .Http { .. } => assert false
+    }
+    let web = contract.Server { name: "w", link: .Http { url: "https://$${HOST}/mcp", headers: [servers.pair("Authorization", "Bearer $${KEY}")] }, enabled: true, scope: .User }
+    let opened = servers.expand(web, ["HOST=example.test", "KEY=k"]) ?? web
+    match opened.link {
+        .Http { url, headers } => assert url == "https://example.test/mcp" && headers[0].value == "Bearer k"
+        .Stdio { .. } => assert false
+    }
+    assert servers.expand(web, ["HOST=example.test"]) is .None
+}
+
+test "fingerprint: folder, name and definition count, case and trailing slash do not" {
+    let base = servers.stdio("s", "node", ["a"], [])
+    let print = servers.fingerprint("C:\\Proj", base)
+    assert print == servers.fingerprint("c:\\proj\\", base)
+    assert print != servers.fingerprint("C:\\Other", base)
+    assert print != servers.fingerprint("C:\\Proj", servers.stdio("other", "node", ["a"], []))
+    assert print != servers.fingerprint("C:\\Proj", servers.stdio("s", "node", ["a", "b"], []))
+    assert print != servers.fingerprint("C:\\Proj", servers.stdio("s", "node", ["a"], [servers.pair("K", "v")]))
+    assert print != servers.fingerprint("C:\\Proj", servers.stdio("s", "node", ["a"], [servers.pair("K", "w")]))
+}
+
+test "project: reads .mcp.json and ignores absent files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("servers_proj")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        assert servers.project(root).is_empty()
+        std.sys.write_text("$root\\.mcp.json", r#"{"mcpServers":{"p":{"command":"node"}}}"#)?
+        let list = servers.project(root)
+        assert list.len() == 1 && list[0].name == "p" && list[0].scope == .Project
+    }
+}
+
+test "expose: safe unique names under the limit" {
+    let taken: Vec<str> = []
+    let one = servers.expose("my.srv", "tools/list", taken)
+    assert one == "mcp__my_srv__tools_list" && one.len() <= 64
+    let two = servers.expose("my.srv", "tools/list", [one.clone()])
+    assert two != one && two.starts_with("mcp__my_srv__tools_list_")
+    let long = servers.expose("a very long server name that keeps going", "and a very long tool name that also keeps going", [])
+    assert long.len() <= 64 && long.starts_with("mcp__")
+}
+
+priv const FAKE: str = r#"$ErrorActionPreference = 'SilentlyContinue'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line.Trim() -eq '') { continue }
+  $msg = $null
+  try { $msg = $line | ConvertFrom-Json } catch { continue }
+  if ($null -eq $msg.id) { continue }
+  if ($msg.method -eq 'server/discover') {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; error = @{ code = -32601; message = 'Method not found' } }
+  } elseif ($msg.method -eq 'initialize') {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ protocolVersion = '2025-11-25'; capabilities = @{ tools = @{ listChanged = $true } }; serverInfo = @{ name = 'fake'; version = '1' } } }
+  } elseif ($msg.method -eq 'tools/list') {
+    $tools = @(
+      @{ name = 'echo'; description = 'Echo text'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } }; required = @('text') }; annotations = @{ readOnlyHint = $true } },
+      @{ name = 'write_thing'; description = 'Changes things'; inputSchema = @{ type = 'object'; properties = @{ text = @{ type = 'string' } } }; annotations = @{ readOnlyHint = $false } }
+    )
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ tools = $tools } }
+  } elseif ($msg.method -eq 'tools/call') {
+    $text = ''
+    if ($null -ne $msg.params.arguments.text) { $text = [string]$msg.params.arguments.text }
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; result = @{ content = @(@{ type = 'text'; text = ('echo:' + $text) }); isError = $false } }
+  } else {
+    $resp = @{ jsonrpc = '2.0'; id = $msg.id; error = @{ code = -32601; message = 'Method not found' } }
+  }
+  $out = $resp | ConvertTo-Json -Compress -Depth 20
+  [Console]::Out.WriteLine($out)
+  [Console]::Out.Flush()
+}
+"#
+
+test "hub: a stdio server lists its tools, Plan hides writes, a call comes back" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("servers_hub")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let script = "$root\\fake_mcp.ps1"
+        std.sys.write_text(script, FAKE)?
+        let srv = contract.Server {
+            name: "my.srv",
+            link: .Stdio { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script], env: [] },
+            enabled: true,
+            scope: .User,
+        }
+        let hub = servers.open([srv], root, [])
+        let evs = servers.events(mut hub)
+        assert evs.len() == 1
+        match evs[0] {
+            .Server { name, state, tools, error } => {
+                assert name == "my.srv" && state is .Ready && tools == 2 && error == ""
+            }
+            _ => assert false
+        }
+        assert servers.owns(hub, "mcp__my_srv__echo") && servers.owns(hub, "mcp__my_srv__write_thing")
+        assert !servers.owns(hub, "read")
+        assert servers.read_only(hub, "mcp__my_srv__echo") && !servers.read_only(hub, "mcp__my_srv__write_thing")
+        let manual = servers.specs(hub, .Manual)
+        assert manual.contains("mcp__my_srv__echo") && manual.contains("mcp__my_srv__write_thing")
+        let plan = servers.specs(hub, .Plan)
+        assert plan.contains("mcp__my_srv__echo") && !plan.contains("mcp__my_srv__write_thing")
+        let out = servers.call(mut hub, "mcp__my_srv__echo", "{\"text\":\"hé\"}") { false }
+        assert out.ok && out.output == "echo:hé"
+        let bad = servers.call(mut hub, "mcp__nope__x", "{}") { false }
+        assert !bad.ok
+        servers.close(move hub)
+    }
+}
+priv fn read_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Net.recv(conn, mut got)? == 0 { break }
+        let text = try { std.text.from_utf8_slice(got.view_of())? } catch { _ => continue }
+        let head = try { text.find("\r\n\r\n")? } catch { _ => continue }
+        let want: u64 = 0
+        let top: str = text[0..head].clone()
+        for line in top.split("\r\n") {
+            if line.starts_with("Content-Length:") {
+                let digits: str = line[15..].clone()
+                want = try { std.num.parse_u64(digits.trim())? } catch { _ => 0u64 }
+            }
+        }
+        if text.len() >= head + 4 + want { break }
+    }
+    std.text.from_utf8_slice(got.view_of())?
+}
+
+priv fn http_reply(conn: std.os.Fd, status: str, extra: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n${extra}Connection: close\r\n\r\n$body"))?
+}
+
+fn serve_mcp_http(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for round in 0..6u64 {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let text = servers.read_http_request(conn)?
+        let at = try { text.find("\r\n\r\n")? } catch { _ => 0u64 }
+        let body = if at + 4 <= text.len() { text[at + 4..text.len].clone() } else { "" }
+        if body.trim() == "" { servers.http_reply(conn, "200 OK", "", "")?; continue }
+        let root = std.json.Cursor.new(std.bytes.of_str(body))
+        let method = root.str_or("method", "")?
+        let id = root.u64_or("id", 0)?
+        if method == "initialize" {
+            let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"web\",\"version\":\"1\"}}}"
+            servers.http_reply(conn, "200 OK", "Mcp-Session-Id: s-1\r\n", out)?
+        } else if method == "notifications/initialized" {
+            servers.http_reply(conn, "202 Accepted", "", "")?
+        } else if method == "tools/list" {
+            let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"look\",\"description\":\"Looks\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}}]}}"
+            servers.http_reply(conn, "200 OK", "", out)?
+        } else if method == "tools/call" {
+            let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"looked\"}]}}"
+            servers.http_reply(conn, "200 OK", "", out)?
+        } else {
+            let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+            servers.http_reply(conn, "200 OK", "", out)?
+        }
+    }
+}
+
+test "hub: an HTTP server answers over streamable HTTP" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let task = fork { try { servers.serve_mcp_http(listener)? } catch { _ => {} } }
+            let srv = contract.Server { name: "web", link: .Http { url: "http://127.0.0.1:$port/mcp", headers: [] }, enabled: true, scope: .User }
+            let live = servers.open([srv], "", [])
+            let evs = servers.events(mut live)
+            assert evs.len() == 1
+            assert servers.owns(live, "mcp__web__look")
+            assert servers.read_only(live, "mcp__web__look")
+            let out = servers.call(mut live, "mcp__web__look", "{\"q\":\"x\"}") { false }
+            assert out.ok && out.output == "looked"
+            servers.close(move live)
+            std.tasks.Task.cancel(move task)
+        }
+    }
+}
