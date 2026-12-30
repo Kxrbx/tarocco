@@ -340,6 +340,8 @@ fn thread_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64, wid
                                 request: card_key(s.asks[a]), tool: s.asks[a].tool.clone()
                                 input: s.asks[a].input.clone(), reason: s.asks[a].reason.clone()
                                 target: s.asks[a].target.clone(), outside: s.asks[a].outside, diff: s.asks[a].diff.clone()
+                                server: s.asks[a].server.clone(), server_tool: s.asks[a].server_tool.clone()
+                                origin: s.asks[a].origin.clone(), can_always: s.asks[a].can_always
                             })
                         }
                     }

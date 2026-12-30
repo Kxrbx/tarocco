@@ -7,6 +7,10 @@ pub struct Ctx {
     open: Vec<str>
     /// A turn is running: the last assistant message is still growing.
     streaming: bool
+    /// Windows asks for less motion.
+    calm: bool = false
+    /// The running turn waits for the user's answer.
+    waiting: bool = false
 }
 
 /// One permission request, as `contract.Event.Ask` delivers it.
@@ -22,6 +26,11 @@ pub struct Ask {
     outside: bool
     /// What would change on disk, as a unified diff, else "".
     diff: str
+    /// MCP calls only, else "". The names are untrusted.
+    server: str = ""
+    server_tool: str = ""
+    origin: str = ""
+    can_always: bool = true
 }
 
 priv fn mix(h: u64, s: str) -> u64 {

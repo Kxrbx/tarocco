@@ -474,10 +474,12 @@ fn on_request(mut st: claude.State, root: std.json.Cursor) needs { std.sys.Fs } 
         respond(mut st, id, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
         return
     }
+    let can_always = st.mode != .Plan && !key.is_empty()
     st.asks.insert(id.clone(), claude.Pending { tool: tool.clone(), input: input.clone(), key })
     st.emit.push(.Ask {
         request: id, tool_id: ask.str_or("tool_use_id", "")?, tool, input, reason: cli_reason(ask),
         target: touch.target, outside: touch.outside, diff: touch.diff,
+        server: "", server_tool: "", origin: "", can_always,
     })
 }
 

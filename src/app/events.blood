@@ -135,12 +135,13 @@ pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<
             out.push(.SaveThread(thread.clone()))
             if !diff.is_empty() { out.push(.Diff(s.threads[i].cwd.clone())) }
         }
-        .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+        .Ask { request, tool_id, tool, input, reason, target, outside, diff, server, server_tool, origin, can_always } => {
             set_tool(mut s, i, tool_id, .Waiting, "", "")
             s.asks.push(app.Pending {
                 thread: thread.clone(), request: request.clone(), tool_id: tool_id.clone()
                 tool: tool.clone(), input: input.clone(), reason: reason.clone()
                 target: target.clone(), outside, diff: diff.clone(), engine: s.engines[slot].born
+                server: server.clone(), server_tool: server_tool.clone(), origin: origin.clone(), can_always
             })
         }
         .AskCancelled(request) => {

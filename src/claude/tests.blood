@@ -46,7 +46,7 @@ fn shown(e: contract.Event) -> str {
         .Reasoning(t) => "think:$t"
         .ToolStart(call) => "start:${call.id}:${call.name}:${call.input}"
         .ToolEnd { id, ok, output, diff } => "end:$id:$ok:$output:$diff"
-        .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+        .Ask { request, tool_id, tool, input, reason, target, outside, diff, .. } => {
             let touch = if target.is_empty() && !outside && diff.is_empty() { "" } else { "|$outside|$target|$diff" }
             "ask:$request:$tool_id:$tool:$reason:$input$touch"
         }

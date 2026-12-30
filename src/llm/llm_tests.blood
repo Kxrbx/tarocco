@@ -222,7 +222,7 @@ fn drive(script: Vec<llm.Mock>, allow: bool, stop_at: str, again: bool) -> llm.T
                 .Reasoning(t) => log.push("[think:$t]")
                 .ToolStart(call) => log.push("[start:${call.name} ${call.input}]")
                 .ToolEnd { id, ok, output, diff } => log.push("[end:$id $ok $output]")
-                .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+                .Ask { request, tool_id, tool, input, reason, target, outside, diff, .. } => {
                     log.push("[ask:$tool]")
                     if stop_at == "env" { log.push("[card:$outside|$target|$reason|$diff]") }
                     if stop_at == "ids" { log.push("[id:$request]") }
@@ -622,7 +622,7 @@ test "engine: an MCP tool asks, runs and returns, with skills in the prompt" {
                     .Text(t) => log.push("[text:$t]")
                     .ToolStart(call) => log.push("[start:${call.name}]")
                     .ToolEnd { id, ok, output, diff } => log.push("[end:$ok $output]")
-                    .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+                    .Ask { request, tool_id, tool, input, reason, target, outside, diff, .. } => {
                         asks = "$tool|$input|$reason"
                         cmds.send(.Answer { request, allow: true, always: false })
                     }

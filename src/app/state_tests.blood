@@ -95,7 +95,7 @@ test "a permission request puts the thread on top and an answer clears it" {
         let s = fresh()
         let _ = send_text(mut s, "one")
         let _ = app.apply_event(mut s, 0, .ToolStart(contract.ToolCall { id: "t", name: "bash", input: "{}", state: .Running, output: "", diff: "" }))
-        let _ = app.apply_event(mut s, 0, .Ask { request: "r", tool_id: "t", tool: "bash", input: "{}", reason: "", target: "", outside: false, diff: "" })
+        let _ = app.apply_event(mut s, 0, .Ask { request: "r", tool_id: "t", tool: "bash", input: "{}", reason: "", target: "", outside: false, diff: "", server: "", server_tool: "", origin: "", can_always: true })
         assert s.waiting("x")
         assert app.groups(s)[0].name == "Waiting for you"
         let told = false
@@ -355,7 +355,7 @@ test "an engine sentence is shown as it is, a bare error gets the advice" {
 
 fn waits(mut s: app.State) {
     let _ = app.apply_event(mut s, 0, .ToolStart(contract.ToolCall { id: "c1", name: "write", input: "{}", state: .Running, output: "", diff: "" }))
-    let _ = app.apply_event(mut s, 0, .Ask { request: "ask-1", tool_id: "c1", tool: "write", input: "{}", reason: "", target: "", outside: false, diff: "" })
+    let _ = app.apply_event(mut s, 0, .Ask { request: "ask-1", tool_id: "c1", tool: "write", input: "{}", reason: "", target: "", outside: false, diff: "", server: "", server_tool: "", origin: "", can_always: true })
 }
 
 /// The state of the only tool call of message `m` in the first thread.

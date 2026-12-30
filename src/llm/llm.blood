@@ -276,7 +276,7 @@ fn ask(mut e: llm.Engine, cmds: std.sync.Channel<contract.Command>, events: std.
     let id = "ask-${net.Http.serial()}"
     let reason = ask_reason(call.name, tools.target("list", "{}", e.cwd), target, outside)
     let diff = tools.preview(call.name, call.args, e.cwd)
-    emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff })
+    emit(events, .Ask { request: id.clone(), tool_id: call.id.clone(), tool: call.name.clone(), input: call.args.clone(), reason, target: target.clone(), outside, diff, server: "", server_tool: "", origin: "", can_always: !key.is_empty() })
     while !e.stop {
         let command = try { cmds.recv()? } catch {
             _ => {

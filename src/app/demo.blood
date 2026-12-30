@@ -142,7 +142,7 @@ pub fn demo_engine(job: contract.Job, cmds: std.sync.Channel<contract.Command>, 
         }
         if text.contains("command") {
             let _ = events.send(.ToolStart(contract.ToolCall { id: "d1", name: "shell", input: r#"{"command":"npm test"}"#, state: .Running, output: "", diff: "" }))
-            let _ = events.send(.Ask { request: "ask-demo", tool_id: "d1", tool: "shell", input: r#"{"command":"npm test"}"#, reason: "Shell command", target: "", outside: false, diff: "" })
+            let _ = events.send(.Ask { request: "ask-demo", tool_id: "d1", tool: "shell", input: r#"{"command":"npm test"}"#, reason: "Shell command", target: "", outside: false, diff: "", server: "", server_tool: "", origin: "", can_always: true })
             let answer = try cmds.recv()
             let .Ok(a) = move answer else { return }
             if a is .Shutdown { return }

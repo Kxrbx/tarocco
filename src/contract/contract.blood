@@ -232,6 +232,13 @@ pub enum Event {
         outside: bool
         /// What the call would change on disk, as a unified diff, else "".
         diff: str
+        /// MCP calls only, else "": the server's and the tool's real names, untrusted, and who
+        /// declared the server ("yours", "this project" or "Claude Code").
+        server: str
+        server_tool: str
+        origin: str
+        /// The engine would remember "always" for this call; false hides the button.
+        can_always: bool
     }
     AskCancelled(str)
     Usage { input: u64, output: u64 }
