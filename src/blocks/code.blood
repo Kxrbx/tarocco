@@ -173,9 +173,9 @@ fn paint_rows<Msg>(mut v: ui.View<Msg>, p: blocks.Pal, rows: Vec<Vec<blocks.Piec
 fn code_block(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, lang: str, code: str, width: f32) {
     let adv = mono_advance(mut v, MONO)
     let (rows, hidden) = code_rows(code, lang, columns(width - 30.0, adv), 400)
-    let frame = framed(mut v, p.code_bg, p.border, 12.0)
+    let frame = framed(mut v, p.code_bg, p.border, 10.0)
     v.col_ix(ix, ui.Box { style: frame }) { mut v =>
-        let head = boxed(mut v, ui.Color.mix_srgb(p.code_bg, p.muted, 0.8), 0.0)
+        let head = boxed(mut v, p.code_bg, 0.0)
         v.row("h", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 6.0 }, style: head }) { mut v =>
             say(mut v, "l", if lang.is_empty() { "text" } else { lang }, p.muted_fg, 12.0, ui.FACE_MEDIUM)
             v.spacer("s", .Fill, .Fixed { pt: 1.0 })
@@ -208,7 +208,7 @@ fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: s
         let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: clean.len(), tone: .Plain }]
         mono_rows(clean, spans, columns(width - 28.0, adv), mut rows)
     }
-    let bg = boxed(mut v, p.field, 12.0)
+    let bg = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, radius: 10.0 })
     let top: f32 = if title.is_empty() { 10.0 } else { 28.0 }
     v.col(key, ui.Box { style: bg, h: .Fixed { pt: rows.len().to_f32() * MONO_LINE + top + 10.0 } }) { mut v =>
         v.describe_label(seen)

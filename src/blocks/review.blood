@@ -86,7 +86,7 @@ fn clip_rows(rows: Vec<blocks.Row>, take: u64, cap: u64) -> (Vec<blocks.Row>, u6
 /// Returns how many lines are not shown in full.
 fn diff_preview(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, patch: str, width: f32, cap: u64) -> u64 {
     let files = parse_patch(patch)
-    let frame = framed(mut v, p.code_bg, p.border, 12.0)
+    let frame = framed(mut v, p.code_bg, p.border, 10.0)
     let hidden: u64 = 0
     v.col(key, ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 1.0, right: 1.0, bottom: 6.0 } }) { mut v =>
         let budget = cap
@@ -132,14 +132,14 @@ fn kind_badge(k: blocks.FileKind) -> str {
 }
 
 priv fn file_header(mut v: ui.View<blocks.Msg>, p: blocks.Pal, f: blocks.FilePatch) {
-    v.row("h", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+    v.row("h", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         icon(mut v, "i", "doc.text", p.muted_fg, 13.0)
         let name = if f.kind is .Renamed { "${f.old} → ${f.new}" } else { f.path() }
         say(mut v, "n", visible(name), p.fg, 12.5, ui.FACE_MONO)
         let badge = kind_badge(f.kind)
         if !badge.is_empty() {
-            let bg = boxed(mut v, p.muted, 9999.0)
-            v.col("b", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 2.0), style: bg }) { mut v =>
+            let bg = boxed(mut v, p.field, 6.0)
+            v.col("b", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: bg }) { mut v =>
                 say(mut v, "t", badge, p.muted_fg, 11.0, ui.FACE_MEDIUM)
             }
         }
@@ -150,7 +150,10 @@ priv fn file_header(mut v: ui.View<blocks.Msg>, p: blocks.Pal, f: blocks.FilePat
 }
 
 priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, fi: u64, f: blocks.FilePatch, width: f32) {
-    let frame = framed(mut v, p.card, p.border, 16.0)
+    let frame = v.style(ui.Style {
+        bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 14.0, clip_children: true
+        shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: if c.dark { 0.30 } else { 0.07 }
+    })
     let path = f.path()
     v.col_ix(fi, ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 1.0, right: 1.0, bottom: 8.0 } }) { mut v =>
         file_header(mut v, p, f)
@@ -210,7 +213,7 @@ priv fn file_card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: 
 fn review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, patch: str, width: f32) {
     let files = parse_patch(patch)
     if files.len() == 0 {
-        let frame = framed(mut v, p.card, p.border, 16.0)
+        let frame = framed(mut v, p.card, p.border, 14.0)
         v.col("empty", ui.Box { style: frame, align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 32.0) }) { mut v =>
             icon(mut v, "i", "checkmark.circle", p.muted_fg, 22.0)
             say(mut v, "t", "No changes to review", p.fg, 15.0, ui.FACE_SEMIBOLD)

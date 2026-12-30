@@ -52,7 +52,7 @@ pub enum Popup { Models, Modes, Palette, Settings, Trust, ConfirmRevert, Confirm
 
 /// The pages of Settings.
 @derive(Copy, Eq, Show)
-pub enum Page { General, Servers, Skills }
+pub enum Page { General, Providers, Servers, Skills }
 
 @derive(Copy, Eq, Show)
 pub enum ThemeMode { System, Light, Dark }

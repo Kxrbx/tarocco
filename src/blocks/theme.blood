@@ -1,10 +1,10 @@
-/// The "sand" colour tokens and small drawing helpers.
+/// Cool-neutral tokens and small drawing helpers, after Beautiful UI.
 namespace blocks
 
-const BODY: f32 = 15.0
-const LINE: f32 = 24.0
-const MONO: f32 = 13.0
-const MONO_LINE: f32 = 20.0
+const BODY: f32 = 14.5
+const LINE: f32 = 23.0
+const MONO: f32 = 12.5
+const MONO_LINE: f32 = 19.0
 
 pub struct Pal {
     bg: ui.Color
@@ -45,24 +45,24 @@ fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 pub fn pal(dark: bool) -> blocks.Pal {
     if dark {
         blocks.Pal {
-            bg: hex(0x0F0F0E), fg: hex(0xFAFAF9), card: hex(0x1A1918), muted: hex(0x282826)
-            muted_fg: hex(0xA1A19E), border: hex(0x30302E), line: hex(0x272626), field: hex(0x1D1D1C)
-            hover: hex(0x242423), code_bg: hex(0x171715), accent: hex(0x51A2FF), ok: hex(0x00BC7D)
-            add_text: hex(0x5EE9B5), add_bg: hex(0x0E2019), del_text: hex(0xFFA2A2), del_bg: hex(0x271212)
-            plus: hex(0x00D492), minus: hex(0xFF6467), fail: hex(0xFF6467), warn_text: hex(0xFEE685)
-            warn_bg: hex(0x1B160D), warn_border: hex(0x6F4708), primary: hex(0xE5E5E4), primary_fg: hex(0x1A1918)
-            s_text: hex(0xF0F6FC), s_comment: hex(0x9198A1), s_keyword: hex(0xFF7B72), s_string: hex(0xA5D6FF)
+            bg: hex(0x17181A), fg: hex(0xF2F3F4), card: hex(0x232427), muted: hex(0x1F2022)
+            muted_fg: hex(0xA5A8AD), border: hex(0x2E3033), line: hex(0x27282B), field: hex(0x2B2C2F)
+            hover: hex(0x313236), code_bg: hex(0x1F2022), accent: hex(0x7EC0FF), ok: hex(0x3CBB72)
+            add_text: hex(0x5BD68B), add_bg: hex(0x263931), del_text: hex(0xFF9AA0), del_bg: hex(0x3F2C2F)
+            plus: hex(0x3CBB72), minus: hex(0xEE5C61), fail: hex(0xEE5C61), warn_text: hex(0xF68F3C)
+            warn_bg: hex(0x36281B), warn_border: hex(0x6E4A2A), primary: hex(0xF2F3F4), primary_fg: hex(0x17181A)
+            s_text: hex(0xF0F6FC), s_comment: hex(0x8B949E), s_keyword: hex(0xFF7B72), s_string: hex(0xA5D6FF)
             s_const: hex(0x79C0FF), s_func: hex(0xD2A8FF), s_var: hex(0xFFA657)
         }
     } else {
         blocks.Pal {
-            bg: hex(0xFCFCFB), fg: hex(0x0A0A08), card: hex(0xFCFCFB), muted: hex(0xF5F5F2)
-            muted_fg: hex(0x6B6B66), border: hex(0xE4E4E3), line: hex(0xEDEDEC), field: hex(0xF2F2F1)
-            hover: hex(0xEBEBEA), code_bg: hex(0xF7F7F5), accent: hex(0x1D6FE8), ok: hex(0x00875A)
-            add_text: hex(0x007A55), add_bg: hex(0xE3F6EE), del_text: hex(0xC10007), del_bg: hex(0xFCE7E7)
-            plus: hex(0x007A55), minus: hex(0xC10007), fail: hex(0xD50B12), warn_text: hex(0x973C00)
-            warn_bg: hex(0xFCF2E2), warn_border: hex(0xFDD597), primary: hex(0x171714), primary_fg: hex(0xFAFAF8)
-            s_text: hex(0x1F2328), s_comment: hex(0x59636E), s_keyword: hex(0xCF222E), s_string: hex(0x0A3069)
+            bg: hex(0xFAFAFB), fg: hex(0x1F2124), card: hex(0xFFFFFF), muted: hex(0xF7F8F9)
+            muted_fg: hex(0x62656B), border: hex(0xECEDEF), line: hex(0xF3F4F5), field: hex(0xF2F2F3)
+            hover: hex(0xF4F5F6), code_bg: hex(0xF7F8F9), accent: hex(0x0070DD), ok: hex(0x199A4D)
+            add_text: hex(0x127A3C), add_bg: hex(0xE8F5ED), del_text: hex(0xC7363B), del_bg: hex(0xFCECEC)
+            plus: hex(0x199A4D), minus: hex(0xE3474C), fail: hex(0xE3474C), warn_text: hex(0xC25A08)
+            warn_bg: hex(0xFDF1E5), warn_border: hex(0xF3C89B), primary: hex(0x1F2124), primary_fg: hex(0xFFFFFF)
+            s_text: hex(0x1F2328), s_comment: hex(0x6E7781), s_keyword: hex(0xCF222E), s_string: hex(0x0A3069)
             s_const: hex(0x0550AE), s_func: hex(0x6639BA), s_var: hex(0x953800)
         }
     }
@@ -134,7 +134,7 @@ fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: blocks.Pal, kind: b
     let line = if kind is .Outline { p.border } else { ui.Color.clear() }
     let st = v.style(ui.Style {
         bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), color: .Some(color)
-        radius: 8.0, border_w: 1.0, border: .Some(line), pad: ui.Insets.xy(12.0, 5.0)
+        radius: 8.0, border_w: 1.0, border: .Some(line), pad: ui.Insets.xy(11.0, 4.0)
         font: font(12.5, ui.FACE_MEDIUM)
     })
     v.button_styled(key, label, st, move msg)

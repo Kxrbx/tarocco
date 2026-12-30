@@ -204,10 +204,10 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
             .Focus(at) => cmds.focus(match at {
                 .Composer => app.composer_id()
                 .Palette => app.panel_id().child("head").child("q")
-                .ApiKey(provider) => app.panel_id().child("body").child("sections").child("key-${contract.provider_slug(provider)}-box").child("key-${contract.provider_slug(provider)}")
+                .ApiKey(provider) => app.panel_id().child("right").child("scroll").child("sections").child("card-${contract.provider_slug(provider)}").child("key-${contract.provider_slug(provider)}-box").child("key-${contract.provider_slug(provider)}")
                 .DialogCancel => app.panel_id().child("actions").child("cancel")
                 .Rename(id) => app.rename_id(id)
-                .Page => app.panel_id().child("pages").child(app.page_key(s.page))
+                .Page => app.panel_id().child("left").child("pages").child("page-${app.page_key(s.page)}")
             })
         }
     }

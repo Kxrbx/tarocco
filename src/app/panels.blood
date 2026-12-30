@@ -5,10 +5,35 @@ namespace app
 fn chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, move msg: app.Msg) {
     let f = font(12.0, ui.FACE_MEDIUM)
     let w = v.measure_text(label, f) + 20.0
-    let st = v.style(ui.Style {
-        bg: .Some(if solid { t.primary } else { t.field }), hover_bg: .Some(if solid { t.primary } else { t.hover })
-        color: .Some(if solid { t.primary_fg } else { t.fg }), radius: 8.0, font: f, pad: ui.Insets.xy(8.0, 4.0)
-    })
+    let st = if solid {
+        v.style(ui.Style {
+            bg: .Some(t.primary), hover_bg: .Some(ui.Color.over_srgb(t.primary, t.bg, 0.15))
+            color: .Some(t.primary_fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover)
+            color: .Some(t.fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
+        })
+    }
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
+}
+
+/// A soft toggle for Enabled / Disabled rows.
+fn toggle_chip(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, on: bool, move msg: app.Msg) {
+    let f = font(12.0, ui.FACE_MEDIUM)
+    let w = v.measure_text(label, f) + 20.0
+    let st = if on {
+        v.style(ui.Style {
+            bg: .Some(t.accent_tint), hover_bg: .Some(ui.Color.mix_srgb(t.accent_tint, t.blue, 0.12))
+            color: .Some(t.blue), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover)
+            color: .Some(t.muted_fg), radius: 8.0, font: f, pad: ui.Insets.xy(10.0, 4.0)
+        })
+    }
     v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, move msg)
 }
 
@@ -27,7 +52,7 @@ fn para(mut v: ui.View<app.Msg>, key: str, text: str, width: f32, color: ui.Colo
 }
 
 fn code_box(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
-    let st = filled(mut v, t.muted, 8.0)
+    let st = v.style(ui.Style { bg: .Some(t.field), border: .Some(t.border), border_w: 1.0, radius: 8.0 })
     v.col(key, ui.Box { pad: ui.Insets.all(10.0), style: st }) { mut v =>
         // Never cut: the user approves what is written here.
         para(mut v, "t", text, width - 20.0, t.fg, 12.0, ui.FACE_MONO, 200)
@@ -39,8 +64,11 @@ fn server_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, i
     let server = s.declared[i].server.clone()
     let print = s.declared[i].print.clone()
     let inner = width - 28.0
-    let st = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.warn_border), border_w: 1.0, radius: 12.0 })
-    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
+    let st = v.style(ui.Style {
+        bg: .Some(t.popover), border: .Some(t.warn_border), border_w: 1.0, radius: 14.0
+        shadow_blur: 20.0, shadow_dy: 5.0, shadow_alpha: if t.dark { 0.32 } else { 0.08 }
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(16.0), style: st }) { mut v =>
         say(mut v, "h", "This project offers an MCP server", t.fg, 14.0, ui.FACE_SEMIBOLD)
         para(mut v, "name", server.name, inner, t.fg, 14.0, ui.FACE_REGULAR, 3)
         let local = server.link is .Stdio { .. }
@@ -74,7 +102,7 @@ fn server_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, se
     let inner = width - 24.0
     let project = !print.is_empty()
     let (state, kind) = app.status_of(s, server.name)
-    let st = v.style(ui.Style { border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    let st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
     v.col(key, ui.Box { gap: 6.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             let color = match kind {
@@ -89,7 +117,7 @@ fn server_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, se
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             if project { chip(t, mut v, "revoke", "Revoke approval", false, .Ext(.Revoke(print.clone()))) }
             else {
-                chip(t, mut v, "on", if server.enabled { "Enabled" } else { "Disabled" }, server.enabled, .Ext(.Toggle(server.name.clone())))
+                toggle_chip(t, mut v, "on", if server.enabled { "Enabled" } else { "Disabled" }, server.enabled, .Ext(.Toggle(server.name.clone())))
                 chip(t, mut v, "rm", "Remove", false, .Ext(.Remove(server.name.clone())))
             }
         }
@@ -109,20 +137,20 @@ fn server_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, se
 }
 
 fn label(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str) {
-    say(mut v, key, text, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+    say(mut v, key, text, t.muted_fg, 11.5, ui.FACE_MEDIUM)
 }
 
 fn box_area(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, hint: str, width: f32, rows: u64) {
     let focused = s.focus == .Some(field)
-    let st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
+    let st = v.style(ui.Style { bg: .Some(t.field), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
     v.col("$key-box", ui.Box { style: st }) { mut v =>
         text_area(t, mut v, key, e, field, focused, hint, width, rows, 13.0, false)
     }
 }
 
 fn server_form(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
-    let st = v.style(ui.Style { border: .Some(t.border), border_w: 1.0, radius: 10.0 })
-    v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+    let st = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col("form", ui.Box { gap: 8.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
         let inner = width - 24.0
         let adding = s.form.kind == .Add
         say(mut v, "h", if adding { "Add a server" } else { "Paste a configuration" }, t.fg, 14.0, ui.FACE_SEMIBOLD)
@@ -198,14 +226,15 @@ fn skills_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32)
             if s.skills[i].scope != scope { continue }
             let name = s.skills[i].name.clone()
             let on = app.skill_on(s, name)
-            v.row("k$i", ui.Box { align: .Start, gap: 8.0 }) { mut v =>
-                v.col("text", ui.Box { w: .Fixed { pt: width - 100.0 }, gap: 2.0 }) { mut v =>
-                    para(mut v, "n", name, width - 100.0, t.fg, 14.0, ui.FACE_SEMIBOLD, 1)
-                    para(mut v, "d", s.skills[i].description, width - 100.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 2)
+            let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+            v.row("k$i", ui.Box { w: .Fixed { pt: width }, align: .Start, gap: 10.0, pad: ui.Insets.all(10.0), style: card }) { mut v =>
+                v.col("text", ui.Box { w: .Fixed { pt: width - 120.0 }, gap: 2.0 }) { mut v =>
+                    para(mut v, "n", name, width - 120.0, t.fg, 13.5, ui.FACE_SEMIBOLD, 1)
+                    para(mut v, "d", s.skills[i].description, width - 120.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 2)
                     if !s.skills[i].in_claude { say(mut v, "c", "Not with Claude", t.muted_fg, 11.0, ui.FACE_REGULAR) }
                 }
                 v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                chip(t, mut v, "on", if on { "Enabled" } else { "Disabled" }, on, .Ext(.Skill(name.clone())))
+                toggle_chip(t, mut v, "on", if on { "Enabled" } else { "Disabled" }, on, .Ext(.Skill(name.clone())))
             }
         }
     }
@@ -218,12 +247,15 @@ fn slash_menu(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) 
     if hits.is_empty() || s.popup is .Some(_) { return }
     let at = std.num.min<u64>(s.slash_ix, hits.len() - 1)
     let first = if at >= 6 { at - 5 } else { 0 }
-    let st = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 12.0 })
+    let st = v.style(ui.Style {
+        bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 10.0
+        shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: if t.dark { 0.4 } else { 0.12 }
+    })
     v.col("slash", ui.Box { pad: ui.Insets.all(6.0), style: st }) { mut v =>
         for k in first..std.num.min<u64>(first + 6, hits.len()) {
             let i = hits[k]
             let on = k == at
-            let row = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None } })
+            let row = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover2) } else { .None } })
             v.row_ix(k, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: row }) { mut v =>
                 v.on_click(.Ext(.Pick(k)))
                 let name = fit(mut v, "/${blocks.visible(s.skills[i].name)}", 200.0, font(13.0, ui.FACE_MONO))

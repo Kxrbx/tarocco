@@ -152,6 +152,7 @@ pub fn pairs_of(server: contract.Server) -> Vec<contract.Pair> {
 pub fn page_key(page: blocks.Page) -> str {
     match page {
         .General => "general"
+        .Providers => "providers"
         .Servers => "servers"
         .Skills => "skills"
     }

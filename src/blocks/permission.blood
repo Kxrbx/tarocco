@@ -74,7 +74,7 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
     let kind = act(ask.tool)
     let inner = width - 34.0
     v.row("h", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-        let tile = boxed(mut v, p.field, 12.0)
+        let tile = boxed(mut v, p.field, 10.0)
         v.col("i", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: tile }) { mut v =>
             icon(mut v, "s", if kind is .Command { "terminal" } else if kind is .Edit || kind is .Write { "pencil" } else if kind is .Web { "globe" } else { "lock" }, p.fg, 15.0)
         }
@@ -108,7 +108,7 @@ fn card(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, ask: blocks.As
         hidden = diff_preview(mut v, "diff", p, ask.diff, inner, cap)
         shown = true
     } else if rows.len() > 0 {
-        let frame = framed(mut v, p.code_bg, p.border, 12.0)
+        let frame = framed(mut v, p.code_bg, p.line, 10.0)
         v.col("diff", ui.Box { style: frame, pad: ui.Insets { left: 1.0, top: 6.0, right: 1.0, bottom: 6.0 } }) { mut v =>
             let take = std.num.min<u64>(rows.len(), cap)
             let (part, cut) = clip_rows(rows, take, cap)

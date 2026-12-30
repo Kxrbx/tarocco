@@ -224,6 +224,27 @@ pub fn work_summary(parts: Vec<contract.Part>) -> str {
     out
 }
 
+/// A 3x3 pixel-wave loader, after Beautiful UI's LoadingState.
+pub fn working<Msg>(dark: bool, mut v: ui.View<Msg>, key: str, label: str) {
+    let p = pal(dark)
+    let g: [f32; 9] = [0.25, 1.0, 0.35, 0.7, 0.35, 1.0, 0.35, 0.8, 0.25]
+    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("g", ui.Box { w: .Fixed { pt: 16.0 }, gap: 2.0 }) { mut v =>
+            for r in 0..3u64 {
+                v.row("r$r", ui.Box { h: .Fixed { pt: 4.0 }, gap: 2.0 }) { mut v =>
+                    for c in 0..3u64 {
+                        let w = g[r * 3 + c]
+                        let color = ui.Color.mix_srgb(p.accent, p.bg, 1.0 - w)
+                        let st = v.style(ui.Style { bg: .Some(color), radius: 1.0 })
+                        v.rect("c$c", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: st })
+                    }
+                }
+            }
+        }
+        if !label.is_empty() { say(mut v, "t", label, p.muted_fg, 12.5, ui.FACE_REGULAR) }
+    }
+}
+
 fn is_text(p: contract.Part) -> bool { p is .Text(_) }
 
 /// Which part indexes fold under the summary of a finished turn, and which stay visible.
@@ -260,11 +281,11 @@ pub fn reasoning_open(open: Vec<str>, id: str, live: bool) -> (bool, str) {
 
 /// A clickable fold header: chevron, label.
 fn fold_row<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, open: bool, label: str, color: ui.Color, extra: str, move msg: Msg) {
-    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover) })
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover) })
     v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
         v.on_click(move msg)
         chevron(mut v, "c", open, p.muted_fg)
-        say(mut v, "l", label, color, 13.5, ui.FACE_REGULAR)
+        say(mut v, "l", label, color, 13.0, ui.FACE_REGULAR)
         if !extra.is_empty() { say(mut v, "x", extra, p.fail, 12.0, ui.FACE_MEDIUM) }
     }
 }
@@ -274,9 +295,12 @@ fn reasoning(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, 
     let label = if live { "Thinking…" } else { "Reasoning" }
     fold_row(mut v, ix * 2, p, open, label, if live { p.accent } else { p.muted_fg }, "", .ToggleFold(key))
     if open {
-        v.col_ix(ix * 2 + 1, ui.Box { pad: ui.Insets { left: 26.0, top: 2.0, bottom: 4.0 } }) { mut v =>
-            let st = v.style(ui.Style { color: .Some(p.muted_fg), font: ui.Font { size_pt: 14.0, line_height: 22.0 } })
-            v.text("t", visible(text.trim().replace("\r\n", "\n")), st)
+        v.col_ix(ix * 2 + 1, ui.Box { pad: ui.Insets { left: 26.0, top: 2.0, bottom: 6.0 } }) { mut v =>
+            let card = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, radius: 10.0 })
+            v.col("rb", ui.Box { pad: ui.Insets.all(10.0), style: card }) { mut v =>
+                let st = v.style(ui.Style { color: .Some(p.muted_fg), font: ui.Font { size_pt: 13.0, line_height: 21.0 } })
+                v.text("t", visible(text.trim().replace("\r\n", "\n")), st)
+            }
         }
     }
 }
@@ -300,13 +324,13 @@ fn tool_row(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, i
     let input = tool_input(call.name, call.input)
     let adv = mono_advance(mut v, 11.5)
     let what = one_line(target(call, input), columns(width - 320.0, adv))
-    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(p.hover) })
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover) })
     v.row_ix(ix * 2, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
         v.on_click(.ToggleFold(fold.clone()))
         chevron(mut v, "c", open, p.muted_fg)
-        say(mut v, "v", verb(call.name, call.state), if call.state is .Running { p.accent } else { p.muted_fg }, 13.5, ui.FACE_REGULAR)
+        say(mut v, "v", verb(call.name, call.state), if call.state is .Running { p.accent } else { p.muted_fg }, 13.0, ui.FACE_REGULAR)
         if !what.is_empty() {
-            let chip = boxed(mut v, p.field, 6.0)
+            let chip = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, radius: 6.0 })
             v.col("w", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: chip }) { mut v =>
                 say(mut v, "t", what, p.fg, 11.5, ui.FACE_MONO)
             }
@@ -378,11 +402,7 @@ fn part(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, parts
 fn assistant(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, parts: Vec<contract.Part>, width: f32) {
     if c.streaming {
         for k in 0..parts.len() { part(c, mut v, p, id, parts, k, width) }
-        v.row("live", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-            let dot = boxed(mut v, p.accent, 4.0)
-            v.rect("d", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
-            if parts.len() == 0 { say(mut v, "t", "Thinking…", p.muted_fg, 13.5, ui.FACE_REGULAR) }
-        }
+        working(c.dark, mut v, "live", if parts.len() == 0 { "Thinking…" } else { "" })
         return
     }
     let (work, answer) = split_turn(parts)
@@ -395,7 +415,14 @@ fn assistant(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, p: blocks.Pal, id: str, 
         }
         let extra = if failed == 0 { "" } else if failed == 1 { "· 1 failure" } else { "· $failed failures" }
         let columns_left = columns(width - 130.0, 6.6)
-        fold_row(mut v, 100000, p, open, one_line(work_summary(parts), columns_left), p.muted_fg, extra, .ToggleFold(fold))
+        let sum = one_line(work_summary(parts), columns_left)
+        let chip = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, hover_bg: .Some(p.hover), radius: 8.0 })
+        v.row_ix(100000, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: chip }) { mut v =>
+            v.on_click(.ToggleFold(fold))
+            chevron(mut v, "c", open, p.muted_fg)
+            say(mut v, "l", sum, p.muted_fg, 12.5, ui.FACE_REGULAR)
+            if !extra.is_empty() { say(mut v, "x", extra, p.fail, 12.0, ui.FACE_MEDIUM) }
+        }
         if open {
             v.col("work", ui.Box { gap: 2.0, pad: ui.Insets { left: 14.0 } }) { mut v =>
                 for k in work { part(c, mut v, p, id, parts, k, width - 14.0) }

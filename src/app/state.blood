@@ -516,6 +516,7 @@ pub fn commands(s: app.State) -> Vec<app.Command> {
     add(mut out, q, "Toggle sidebar", "Ctrl+B", .ToggleSidebar)
     add(mut out, q, "Add project", "", .AddProject)
     add(mut out, q, "Settings", "", .OpenPopup(.Settings))
+    add(mut out, q, "Providers", "", .OpenSettings(.Providers))
     add(mut out, q, "MCP servers", "", .OpenSettings(.Servers))
     add(mut out, q, "Skills", "", .OpenSettings(.Skills))
     add(mut out, q, "Light theme", "", .SetTheme(.Light))
@@ -904,7 +905,7 @@ fn open_popup(mut s: app.State, p: blocks.Popup, mut out: Vec<app.Action>) {
         .Settings => {
             out.push(.ClaudeStatus)
             out.push(.Extras(app.here(s)))
-            out.push(.Focus(if s.page == .General { .ApiKey(.OpenCodeGo) } else { .Page }))
+            out.push(.Focus(.Page))
         }
         _ => {}
     }

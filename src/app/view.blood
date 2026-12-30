@@ -1,17 +1,17 @@
 // Draws the window: sidebar, header, thread, composer and popups.
 namespace app
 
-const SIDEBAR: f32 = 256.0
-const COLUMN: f32 = 704.0
+const SIDEBAR: f32 = 240.0
+const COLUMN: f32 = 720.0
 const LINE: f32 = 24.0
 
 pub fn composer_id() -> ui.Id {
-    ui.key("app").child("main").child("content").child("dock").child("col").child("card").child("input")
+    ui.key("app").child("main").child("content").child("pane").child("dock").child("col").child("card").child("input")
 }
 
 pub fn panel_id() -> ui.Id { ui.key("app").child("veil").child("panel") }
 
-pub fn thread_id() -> ui.Id { ui.key("app").child("main").child("content").child("thread") }
+pub fn thread_id() -> ui.Id { ui.key("app").child("main").child("content").child("pane").child("thread") }
 
 pub fn thread_end_id() -> ui.Id { app.thread_id().child("wrap").child("col").child("end") }
 
@@ -63,11 +63,11 @@ fn icon(mut v: ui.View<app.Msg>, key: str, name: str, color: ui.Color, size: f32
 
 /// A square button showing one icon; `label` is its accessible name.
 fn icon_button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str, label: str, size: f32, move msg: app.Msg) {
-    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover2) })
     v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        icon(mut v, "i", name, t.muted_fg, 16.0)
+        icon(mut v, "i", name, t.muted_fg, 15.0)
     }
 }
 
@@ -76,13 +76,13 @@ fn button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: b
     let st = if solid {
         v.style(ui.Style { bg: .Some(t.primary), hover_bg: .Some(ui.Color.over_srgb(t.primary, t.bg, 0.15)), radius: 8.0 })
     } else {
-        v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.hover), radius: 8.0 })
+        v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover), radius: 8.0 })
     }
-    let f = font(14.0, ui.FACE_MEDIUM)
+    let f = font(13.0, ui.FACE_MEDIUM)
     let w = v.measure_text(label, f) + 24.0
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        say(mut v, "t", label, if solid { t.primary_fg } else { t.fg }, 14.0, ui.FACE_MEDIUM)
+        say(mut v, "t", label, if solid { t.primary_fg } else { t.fg }, 13.0, ui.FACE_MEDIUM)
     }
 }
 
@@ -90,12 +90,12 @@ fn button(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: b
 fn item(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, symbol: str, label: str, on: bool, move msg: app.Msg) {
     let st = v.style(ui.Style {
         radius: 8.0, hover_bg: .Some(t.hover)
-        bg: if on { .Some(t.hover) } else { .None }
+        bg: if on { .Some(t.hover2) } else { .None }
     })
     v.row(key, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
         v.on_click(move msg)
         if !symbol.is_empty() { icon(mut v, "i", symbol, t.muted_fg, 14.0) }
-        say(mut v, "t", label, t.fg, 14.0, ui.FACE_REGULAR)
+        say(mut v, "t", label, t.fg, 13.5, ui.FACE_REGULAR)
     }
 }
 
@@ -260,7 +260,11 @@ fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, fi
 // ---- Sidebar ------------------------------------------------------------------------------
 
 fn search_box(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, value: str, send: |move str| -> app.Msg) {
-    let st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, ui.FACE_REGULAR) })
+    let st = v.style(ui.Style {
+        bg: .Some(t.popover), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0), font: font(13.0, ui.FACE_REGULAR)
+        shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.2 } else { 0.04 }
+    })
     v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }, send)
 }
 
@@ -270,25 +274,26 @@ fn thread_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64) {
     let rename = "rename:$id"
     if s.open(rename) {
         v.row("edit-$id", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-            let st = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg), border: .Some(t.ring), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, ui.FACE_REGULAR) })
+            let st = v.style(ui.Style { bg: .Some(t.popover), color: .Some(t.fg), border: .Some(t.ring), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: font(13.0, ui.FACE_REGULAR) })
             let owner = id.clone()
-            v.field("name", "New title", s.threads[i].title, ui.FieldSpec { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 28.0 }, style: st }, { move title => .B(.RenameThread { id: owner.clone(), title }) })
+            v.field("name", "New title", s.threads[i].title, ui.FieldSpec { w: .Fixed { pt: 192.0 }, h: .Fixed { pt: 28.0 }, style: st }, { move title => .B(.RenameThread { id: owner.clone(), title }) })
             v.on_key(.Enter, ui.Mods {}, .B(.ToggleFold(rename.clone())))
             icon_button(t, mut v, "ok", "checkmark", "Done", 28.0, .B(.ToggleFold(rename.clone())))
         }
         return
     }
     let active = s.current == id
-    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if active { .Some(t.hover) } else { .None } })
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover), bg: if active { .Some(t.hover2) } else { .None } })
     v.row("t-$id", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: st }) { mut v =>
         v.on_click(.B(.OpenThread(id.clone())))
         let waiting = s.waiting(id)
         let live = waiting || s.running(id)
-        if live { say(mut v, "live", "●", if waiting { t.warn_fg } else { t.blue }, 10.0, ui.FACE_REGULAR) }
+        if live { say(mut v, "live", "●", if waiting { t.warn_fg } else { t.blue }, 8.5, ui.FACE_REGULAR) }
         let more = active || s.open(menu) || v.hover_within(v.scope_id())
-        let room: f32 = 220.0 - (if live { 16.0 } else { 0.0 }) - (if more { 32.0 } else { 0.0 })
-        let title = fit(mut v, s.threads[i].title, room, font(13.5, ui.FACE_REGULAR))
-        say(mut v, "title", title, t.fg, 13.5, ui.FACE_REGULAR)
+        let room: f32 = 168.0 - (if live { 16.0 } else { 0.0 }) - (if more { 30.0 } else { 0.0 })
+        let face = if active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+        let title = fit(mut v, s.threads[i].title, room, font(13.0, face))
+        say(mut v, "title", title, t.fg, 13.0, face)
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if more {
             icon_button(t, mut v, "more", "ellipsis", "Thread actions", 24.0, .B(.ToggleFold(menu.clone())))
@@ -303,29 +308,41 @@ fn thread_row(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, i: u64) {
 }
 
 fn section(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str) {
-    v.col(key, ui.Box { pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 4.0 } }) { mut v =>
-        say(mut v, "n", name, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+    v.col(key, ui.Box { pad: ui.Insets { left: 10.0, top: 12.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+        say(mut v, "n", name, t.muted_fg, 11.5, ui.FACE_MEDIUM)
     }
 }
 
 fn sidebar(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     let st = filled(mut v, t.sidebar, 0.0)
-    v.col("side", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, style: st }) { mut v =>
-        v.col("top", ui.Box { pad: ui.Insets.all(8.0), gap: 4.0 }) { mut v =>
-            item(t, mut v, "new", "square.and.pencil", "New thread", s.open("app:new"), .B(.ToggleFold("app:new")))
-            if s.open("app:new") {
-                v.col("projects", ui.Box { pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
-                    for i in 0..s.settings.projects.len() {
-                        let cwd = s.settings.projects[i].clone()
-                        item(t, mut v, "p$i", "folder", app.project_name(cwd), false, .B(.NewThread(cwd.clone())))
-                    }
-                    item(t, mut v, "add", "plus", "Add project…", false, .B(.AddProject))
-                }
-            }
-            search_box(t, mut v, "search", "Search threads", s.search, { move q => .B(.SearchThreads(q)) })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 10.0 }, gap: 4.0, style: st }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            app.mark(mut v, 20.0)
+            say(mut v, "name", "Tarocco", t.fg, 15.0, ui.FACE_SEMIBOLD)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            icon_button(t, mut v, "hide", "sidebar.left", "Hide sidebar (Ctrl+B)", 26.0, .B(.ToggleSidebar))
         }
+        let newst = v.style(ui.Style {
+            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 8.0, hover_bg: .Some(t.hover)
+            shadow_blur: 8.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.22 } else { 0.05 }
+        })
+        v.row("new", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: newst }) { mut v =>
+            v.on_click(.B(.ToggleFold("app:new")))
+            icon(mut v, "i", "square.and.pencil", t.fg, 14.0)
+            say(mut v, "t", "New thread", t.fg, 13.5, ui.FACE_MEDIUM)
+        }
+        if s.open("app:new") {
+            v.col("projects", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+                for i in 0..s.settings.projects.len() {
+                    let cwd = s.settings.projects[i].clone()
+                    item(t, mut v, "p$i", "folder", app.project_name(cwd), false, .B(.NewThread(cwd.clone())))
+                }
+                item(t, mut v, "add", "plus", "Add project…", false, .B(.AddProject))
+            }
+        }
+        search_box(t, mut v, "search", "Search threads", s.search, { move q => .B(.SearchThreads(q)) })
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
-            v.col("groups", ui.Box { pad: ui.Insets.xy(8.0, 0.0), gap: 2.0 }) { mut v =>
+            v.col("groups", ui.Box { gap: 2.0 }) { mut v =>
                 let groups = app.groups(s)
                 let shown: u64 = 0
                 for g in 0..groups.len() {
@@ -345,58 +362,107 @@ fn sidebar(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
                 }
             }
         }
-        v.col("foot", ui.Box { pad: ui.Insets.all(8.0), gap: 2.0 }) { mut v =>
+        hline(mut v, "footline", t.border)
+        v.col("foot", ui.Box { gap: 2.0 }) { mut v =>
+            let cmdst = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+            v.row("commands", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: cmdst }) { mut v =>
+                v.on_click(.B(.OpenPopup(.Palette)))
+                icon(mut v, "i", "command", t.muted_fg, 14.0)
+                say(mut v, "t", "Commands", t.fg, 13.5, ui.FACE_REGULAR)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                say(mut v, "k", "Ctrl+K", t.muted_fg, 10.5, ui.FACE_MONO)
+            }
             item(t, mut v, "addproj", "folder", "Add project", false, .B(.AddProject))
             item(t, mut v, "settings", "gearshape", "Settings", false, .B(.OpenPopup(.Settings)))
         }
     }
-    let line = filled(mut v, t.border, 0.0)
-    v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
 }
 
 // ---- Header, thread and composer ----------------------------------------------------------
 
 fn tab(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, on: bool, move msg: app.Msg) {
-    let w = v.measure_text(label, font(14.0, ui.FACE_MEDIUM)) + 16.0
-    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 47.0 }, align: .Center }) { mut v =>
+    let w = v.measure_text(label, font(12.5, ui.FACE_MEDIUM)) + 22.0
+    let st = if on {
+        v.style(ui.Style {
+            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 6.0
+            shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.25 } else { 0.06 }
+        })
+    } else {
+        v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
+    }
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        v.spacer("over", .Fill, .Fixed { pt: 14.0 })
-        say(mut v, "t", label, if on { t.fg } else { t.muted_fg }, 14.0, ui.FACE_MEDIUM)
-        v.spacer("under", .Fill, .Fill)
-        let bar = filled(mut v, if on { t.fg } else { t.bg }, 1.0)
-        v.rect("bar", ui.Box { h: .Fixed { pt: 2.0 }, style: bar })
+        say(mut v, "t", label, if on { t.fg } else { t.muted_fg }, 12.5, ui.FACE_MEDIUM)
     }
 }
 
 fn header(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
-    v.row("head", ui.Box { h: .Fixed { pt: 47.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+    v.row("head", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         icon_button(t, mut v, "side", "line.3.horizontal", "Sidebar (Ctrl+B)", 28.0, .B(.ToggleSidebar))
         if s.thread(s.current) is .Some(i) {
-            let title = fit(mut v, s.threads[i].title, std.num.max<f32>(80.0, width - 320.0), font(14.0, ui.FACE_MEDIUM))
-            say(mut v, "title", title, t.fg, 14.0, ui.FACE_MEDIUM)
-            say(mut v, "project", app.project_name(s.threads[i].cwd), t.muted_fg, 11.0, ui.FACE_MONO)
+            let room = std.num.max<f32>(80.0, width - 340.0)
+            let title = fit(mut v, s.threads[i].title, room, font(13.5, ui.FACE_MEDIUM))
+            say(mut v, "title", title, t.fg, 13.5, ui.FACE_MEDIUM)
+            let pf = font(10.5, ui.FACE_MONO)
+            let pname = fit(mut v, app.project_name(s.threads[i].cwd), 130.0, pf)
+            let pw = v.measure_text(pname, pf) + 14.0
+            let chip = filled(mut v, t.field, 6.0)
+            v.row("proj", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: chip }) { mut v =>
+                say(mut v, "p", pname, t.muted_fg, 10.5, ui.FACE_MONO)
+            }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if s.notice_ticks > 0 { pill(t, mut v, "notice", s.notice) }
-        tab(t, mut v, "chat", "Chat", s.tab == .Chat, .B(.ShowTab(.Chat)))
-        tab(t, mut v, "diff", "Diff", s.tab == .Diff, .B(.ShowTab(.Diff)))
+        let seg = filled(mut v, t.field, 8.0)
+        v.row("tabs", ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets.all(2.0), style: seg }) { mut v =>
+            tab(t, mut v, "chat", "Chat", s.tab == .Chat, .B(.ShowTab(.Chat)))
+            tab(t, mut v, "diff", "Diff", s.tab == .Diff, .B(.ShowTab(.Diff)))
+        }
     }
     hline(mut v, "headline", t.hairline)
 }
 
 fn welcome(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
-    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-        app.mark(mut v, 48.0)
-        say(mut v, "h", "What would you like to do?", t.fg, 24.0, ui.FACE_MEDIUM)
-        if s.settings.projects.is_empty() && s.thread(s.current) is .None {
-            say(mut v, "p", "Add a project folder to get started.", t.muted_fg, 14.0, ui.FACE_REGULAR)
-            button(t, mut v, "add", "Add project", true, .B(.AddProject))
-        } else {
-            say(mut v, "p", "Type your request below. Ctrl+K opens commands.", t.muted_fg, 14.0, ui.FACE_REGULAR)
+    let maxw = std.num.min<f32>(620.0, std.num.max<f32>(320.0, v.width() - 64.0))
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, top: 12.0, right: 24.0, bottom: 12.0 } }) { mut v =>
+        v.col("hero", ui.Box { w: .Fixed { pt: maxw }, align: .Center, gap: 6.0 }) { mut v =>
+            app.mark(mut v, 42.0)
+            say(mut v, "hello", "Hello", t.muted_fg, 15.0, ui.FACE_REGULAR)
+            say(mut v, "h", "What can I help you with?", t.fg, 26.0, ui.FACE_MEDIUM)
+            say(mut v, "p", "Tarocco works in your projects, with the tools and models you choose.", t.muted_fg, 13.5, ui.FACE_REGULAR)
+            v.rect("gap", ui.Box { h: .Fixed { pt: 10.0 } })
+            if s.settings.projects.is_empty() && s.thread(s.current) is .None {
+                say(mut v, "p2", "Add a project folder to get started.", t.muted_fg, 13.5, ui.FACE_REGULAR)
+                button(t, mut v, "add", "Add project", true, .B(.AddProject))
+            } else {
+                v.col("start", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    let n = std.num.min<u64>(s.settings.projects.len(), 3)
+                    for i in 0..n {
+                        let cwd = s.settings.projects[i].clone()
+                        let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+                        v.row("s$i", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                            v.on_click(.B(.NewThread(cwd.clone())))
+                            icon(mut v, "i", "folder", t.muted_fg, 15.0)
+                            v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                                say(mut v, "n", "New thread in ${app.project_name(cwd.clone())}", t.fg, 13.5, ui.FACE_MEDIUM)
+                                let path = fit(mut v, cwd.clone(), maxw - 60.0, font(11.0, ui.FACE_MONO))
+                                say(mut v, "d", path, t.muted_fg, 11.0, ui.FACE_MONO)
+                            }
+                        }
+                    }
+                    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+                    v.row("add", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                        v.on_click(.B(.AddProject))
+                        icon(mut v, "i", "plus", t.muted_fg, 14.0)
+                        say(mut v, "n", "Add a project…", t.muted_fg, 13.5, ui.FACE_REGULAR)
+                    }
+                }
+            }
+            v.rect("gap2", ui.Box { h: .Fixed { pt: 8.0 } })
+            say(mut v, "hint", "Enter sends  ·  Shift+Enter adds a line  ·  Ctrl+K opens commands", t.muted_fg, 11.5, ui.FACE_REGULAR)
         }
     }
 }
-
 fn banner(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
     let st = v.style(ui.Style { bg: .Some(t.warn_bg), border: .Some(t.warn_border), border_w: 1.0, radius: 8.0 })
     v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
@@ -473,50 +539,56 @@ fn diff_view(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
 }
 
 fn picker(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, move msg: app.Msg) {
-    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
-    let w = v.measure_text(label, font(12.0, ui.FACE_MEDIUM)) + 38.0
-    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(t.hover) })
+    let w = v.measure_text(label, font(12.0, ui.FACE_MEDIUM)) + 36.0
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
         v.on_click(move msg)
         say(mut v, "t", label, t.muted_fg, 12.0, ui.FACE_MEDIUM)
-        icon(mut v, "i", "chevron.down", t.muted_fg, 10.0)
+        icon(mut v, "i", "chevron.down", t.muted_fg, 9.0)
     }
 }
 
 /// A small read-only badge.
 fn pill(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str) {
-    let st = filled(mut v, t.muted, 12.0)
-    let w = v.measure_text(label, font(11.0, ui.FACE_MONO)) + 20.0
+    let st = filled(mut v, t.field, 12.0)
+    let w = v.measure_text(label, font(10.5, ui.FACE_MONO)) + 18.0
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.describe_label(label)
-        say(mut v, "t", label, t.muted_fg, 11.0, ui.FACE_MONO)
+        say(mut v, "t", label, t.muted_fg, 10.5, ui.FACE_MONO)
     }
 }
 
 fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
     let column = std.num.min<f32>(COLUMN, width - 32.0)
-    v.col("dock", ui.Box { align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+    v.col("dock", ui.Box { align: .Center, pad: ui.Insets { left: 16.0, top: 2.0, right: 16.0, bottom: 14.0 } }) { mut v =>
         v.col("col", ui.Box { w: .Fixed { pt: column }, gap: 8.0 }) { mut v =>
             let stat = app.diff_stat(s.diff)
             if stat.files > 0 && s.tab == .Chat {
-                let st = v.style(ui.Style { bg: .Some(t.field), hover_bg: .Some(t.hover), radius: 8.0 })
+                let st = v.style(ui.Style {
+                    bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, hover_bg: .Some(t.hover), radius: 8.0
+                    shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: if t.dark { 0.2 } else { 0.04 }
+                })
                 let label = if stat.files == 1 { "1 file changed" } else { "${stat.files} files changed" }
                 let added = "+${stat.added}"
                 let removed = "−${stat.removed}"
                 let mono = font(11.0, ui.FACE_MONO)
-                let w = v.measure_text(label, font(13.0, ui.FACE_REGULAR)) + v.measure_text(added, mono) + v.measure_text(removed, mono) + 40.0
+                let w = v.measure_text(label, font(12.5, ui.FACE_REGULAR)) + v.measure_text(added, mono) + v.measure_text(removed, mono) + 54.0
                 v.row("changes", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
                     v.on_click(.B(.ShowTab(.Diff)))
-                    say(mut v, "t", label, t.fg, 13.0, ui.FACE_REGULAR)
+                    say(mut v, "t", label, t.fg, 12.5, ui.FACE_REGULAR)
                     say(mut v, "add", added, t.add, 11.0, ui.FACE_MONO)
                     say(mut v, "del", removed, t.del, 11.0, ui.FACE_MONO)
                 }
             }
             slash_menu(s, t, mut v, column)
             let focused = s.focus == .Some(.Composer)
-            let card = v.style(ui.Style { bg: .Some(t.composer), border: .Some(if focused { t.focus } else { t.border }), border_w: 1.0, radius: 16.0 })
-            v.col("card", ui.Box { gap: 4.0, pad: ui.Insets.all(8.0), style: card }) { mut v =>
-                text_area(t, mut v, "input", s.composer, .Composer, focused, "Send a message…", column - 16.0, 8, 15.0, !app.slash(s).is_empty())
-                v.row("actions", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            let card = v.style(ui.Style {
+                bg: .Some(t.composer), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 14.0
+                shadow_blur: 22.0, shadow_dy: 5.0, shadow_alpha: if t.dark { 0.38 } else { 0.08 }
+            })
+            v.col("card", ui.Box { gap: 2.0, pad: ui.Insets.all(8.0), style: card }) { mut v =>
+                text_area(t, mut v, "input", s.composer, .Composer, focused, "Send a message…", column - 16.0, 8, 14.5, !app.slash(s).is_empty())
+                v.row("actions", ui.Box { align: .Center, gap: 2.0 }) { mut v =>
                     let (provider, model) = app.current_model(s)
                     picker(t, mut v, "model", app.model_name(s, provider, model), .B(.OpenPopup(.Models)))
                     picker(t, mut v, "mode", app.mode_name(s.mode(s.current)), .B(.OpenPopup(.Modes)))
@@ -524,14 +596,13 @@ fn composer(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
                     if s.usage.lookup(s.current) is .Some(used) { pill(t, mut v, "usage", app.usage_label(used, app.context_window(s))) }
                     let running = s.running(s.current)
                     let empty = s.composer.text.trim().is_empty()
-                    let st = v.style(ui.Style {
-                        bg: .Some(t.primary), radius: 16.0
-                        opacity: if empty && !running { 0.4 } else { 1.0 }
-                    })
-                    v.row("send", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                    let idle = empty && !running
+                    let st = v.style(ui.Style { bg: .Some(if idle { t.field } else { t.primary }), radius: 8.0 })
+                    v.row("send", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
                         v.on_click(.B(if running { .Stop } else { .Send }))
                         v.describe_label(if running { "Stop response" } else { "Send" })
-                        icon(mut v, "i", if running { "stop.fill" } else { "arrow.up" }, t.primary_fg, 14.0)
+                        let glyph = if running { "stop.fill" } else { "arrow.up" }
+                        icon(mut v, "i", glyph, if idle { t.muted_fg } else { t.primary_fg }, 14.0)
                     }
                 }
             }
@@ -606,15 +677,48 @@ fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
     }
 }
 
+fn provider_hint(p: contract.Provider) -> str {
+    match p {
+        .Claude => "Runs Claude Code on this PC; you sign in there."
+        .OpenCodeGo => "Key from opencode.ai"
+        .OpenGateway => "OpenAI-compatible gateway; its address can be changed below."
+        .OpenAI => "Key from platform.openai.com"
+        .Gemini => "Key from Google AI Studio"
+        .XAI => "Key from console.x.ai"
+        .DeepSeek => "Key from platform.deepseek.com"
+        .Mistral => "Key from console.mistral.ai"
+        .Groq => "Key from console.groq.com"
+        .OpenRouter => "Key from openrouter.ai"
+    }
+}
+
+fn page_title(page: blocks.Page) -> str {
+    match page {
+        .General => "General"
+        .Providers => "Providers"
+        .Servers => "MCP servers"
+        .Skills => "Skills"
+    }
+}
+
+fn page_sub(page: blocks.Page) -> str {
+    match page {
+        .General => "Connection, appearance and shortcuts."
+        .Providers => "Connect the services you use. Keys stay encrypted on this PC."
+        .Servers => "MCP servers add tools to your threads, with the same permission cards."
+        .Skills => "Skills are folders with a SKILL.md file; call them with / in the composer."
+    }
+}
+
 fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, provider: contract.Provider, saved: bool, width: f32) {
     let key = "key-${contract.provider_slug(provider)}"
     let field = app.Field.ApiKey(provider)
     let e = app.key_edit_of(s, provider)
     let focused = s.focus == .Some(field)
-    let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
+    let box = v.style(ui.Style { bg: .Some(t.field), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
     let hint = if saved { "Key saved, paste another to replace it" } else { "Paste your API key" }
     v.col("$key-box", ui.Box { style: box }) { mut v =>
-        text_area(t, mut v, key, e, field, focused, hint, width, 1, 14.0, false)
+        text_area(t, mut v, key, e, field, focused, hint, width, 1, 13.5, false)
     }
     v.row("$key-save", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         button(t, mut v, "save", "Save key", false, .B(.SaveKey(provider)))
@@ -625,69 +729,161 @@ fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, provider: con
     }
 }
 
-fn status(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, name: str, state: str, good: bool) {
-    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        say(mut v, "n", name, t.fg, 14.0, ui.FACE_SEMIBOLD)
-        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        say(mut v, "d", "●", if good { t.add } else { t.muted_fg }, 9.0, ui.FACE_REGULAR)
-        say(mut v, "s", state, t.muted_fg, 12.0, ui.FACE_REGULAR)
-    }
-}
-
-fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, height: f32) {
-    v.row("title", ui.Box { align: .Center, pad: ui.Insets { left: 20.0, top: 12.0, right: 12.0, bottom: 4.0 } }) { mut v =>
-        say(mut v, "t", "Settings", t.fg, 16.0, ui.FACE_MEDIUM)
-        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        icon_button(t, mut v, "close", "xmark", "Close", 28.0, .B(.ClosePopup))
-    }
-    v.row("pages", ui.Box { gap: 6.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
-        chip(t, mut v, "general", "General", s.page == .General, .B(.OpenSettings(.General)))
-        chip(t, mut v, "servers", "MCP servers", s.page == .Servers, .B(.OpenSettings(.Servers)))
-        chip(t, mut v, "skills", "Skills", s.page == .Skills, .B(.OpenSettings(.Skills)))
-    }
-    let inner = width - 40.0
-    // One scroll per page: each keeps its own position.
-    let body = match s.page {
-        .General => "body"
-        .Servers => "servers"
-        .Skills => "skills"
-    }
-    v.scroll(body, ui.Box { h: .Fixed { pt: std.num.min<f32>(500.0, height - 180.0) } }) { mut v =>
-        v.col("sections", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 8.0, right: 20.0, bottom: 20.0 } }) { mut v =>
-            if s.page == .Servers { servers_page(s, t, mut v, inner) }
-            else if s.page == .Skills { skills_page(s, t, mut v, inner) }
-            else { general_page(s, t, mut v, inner) }
+fn provider_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: contract.Provider, width: f32) {
+    let slug = contract.provider_slug(p)
+    let has = app.has_key(s, p)
+    let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col("card-$slug", ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        v.row("top-$slug", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            say(mut v, "dot", "●", if has { t.add } else { t.muted_fg }, 8.5, ui.FACE_REGULAR)
+            say(mut v, "n", contract.provider_label(p), t.fg, 13.5, ui.FACE_SEMIBOLD)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            let badge = filled(mut v, t.field, 6.0)
+            let label = if has { "Key saved" } else { "No key" }
+            let bw = v.measure_text(label, font(10.5, ui.FACE_MONO)) + 14.0
+            v.row("badge", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: badge }) { mut v =>
+                say(mut v, "t", label, t.muted_fg, 10.5, ui.FACE_MONO)
+            }
         }
-    }
-}
-
-fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32) {
-    let claude = if s.claude == 1 { "Connected" } else if s.claude == 2 { "Not connected" } else { "Checking…" }
-    status(t, mut v, "claude", "Claude", claude, s.claude == 1)
-    button(t, mut v, "signin", "Connect", s.claude != 1, .B(.SignInClaude))
-    hline(mut v, "l-claude", t.hairline)
-    for p in contract.http_providers() {
-        let slug = contract.provider_slug(p)
-        let has = app.has_key(s, p)
-        status(t, mut v, "st-${slug}", contract.provider_label(p), if has { "Key saved" } else { "No key" }, has)
+        say(mut v, "hint", provider_hint(p), t.muted_fg, 12.0, ui.FACE_REGULAR)
         if p is .OpenGateway {
-            say(mut v, "urll", "Address", t.muted_fg, 12.0, ui.FACE_REGULAR)
+            say(mut v, "urll", "Address", t.muted_fg, 11.5, ui.FACE_MEDIUM)
             search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
             if !app.valid_base_url(s.settings.gateway_url) {
                 say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
             }
         }
-        key_field(s, t, mut v, p, has, inner)
-        hline(mut v, "l-${slug}", t.hairline)
-    }
-    say(mut v, "themel", "Theme", t.fg, 14.0, ui.FACE_SEMIBOLD)
-    v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
-        button(t, mut v, "system", "System", s.settings.theme == "system", .B(.SetTheme(.System)))
-        button(t, mut v, "light", "Light", s.settings.theme == "light", .B(.SetTheme(.Light)))
-        button(t, mut v, "dark", "Dark", s.settings.theme == "dark", .B(.SetTheme(.Dark)))
+        key_field(s, t, mut v, p, has, width - 24.0)
     }
 }
 
+fn settings_nav(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, symbol: str, label: str, on: bool, move msg: app.Msg) {
+    let st = if on {
+        v.style(ui.Style { bg: .Some(t.hover2), radius: 8.0 })
+    } else {
+        v.style(ui.Style { radius: 8.0, hover_bg: .Some(t.hover) })
+    }
+    v.row("page-$key", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        icon(mut v, "i", symbol, if on { t.fg } else { t.muted_fg }, 14.0)
+        say(mut v, "t", label, if on { t.fg } else { t.muted_fg }, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    }
+}
+
+fn settings_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, height: f32) {
+    let h = std.num.min<f32>(560.0, std.num.max<f32>(380.0, height - 96.0))
+    let leftw = 176.0
+    let inner = width - leftw - 1.0 - 40.0
+    v.row("settings", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h } }) { mut v =>
+        let lstyle = filled(mut v, t.sidebar, 0.0)
+        v.col("left", ui.Box { w: .Fixed { pt: leftw }, h: .Fill, pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 12.0 }, gap: 4.0, style: lstyle }) { mut v =>
+            v.row("brand", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                app.mark(mut v, 20.0)
+                say(mut v, "t", "Settings", t.fg, 15.0, ui.FACE_SEMIBOLD)
+            }
+            v.rect("gap", ui.Box { h: .Fixed { pt: 6.0 } })
+            v.col("pages", ui.Box { gap: 2.0 }) { mut v =>
+                settings_nav(t, mut v, "general", "gearshape", "General", s.page == .General, .B(.OpenSettings(.General)))
+                settings_nav(t, mut v, "providers", "globe", "Providers", s.page == .Providers, .B(.OpenSettings(.Providers)))
+                settings_nav(t, mut v, "servers", "tray", "MCP servers", s.page == .Servers, .B(.OpenSettings(.Servers)))
+                settings_nav(t, mut v, "skills", "sparkles", "Skills", s.page == .Skills, .B(.OpenSettings(.Skills)))
+            }
+            v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+            say(mut v, "ver", "Tarocco 0.1.0", t.muted_fg, 11.0, ui.FACE_REGULAR)
+        }
+        let line = filled(mut v, t.border, 0.0)
+        v.rect("vline", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+        v.col("right", ui.Box { w: .Fixed { pt: width - leftw - 1.0 }, h: .Fill }) { mut v =>
+            v.col("rhead", ui.Box { gap: 2.0, pad: ui.Insets { left: 20.0, top: 14.0, right: 14.0, bottom: 10.0 } }) { mut v =>
+                v.row("rtop", ui.Box { align: .Center }) { mut v =>
+                    say(mut v, "title", page_title(s.page), t.fg, 16.0, ui.FACE_SEMIBOLD)
+                    v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+                    icon_button(t, mut v, "close", "xmark", "Close", 28.0, .B(.ClosePopup))
+                }
+                say(mut v, "sub", page_sub(s.page), t.muted_fg, 12.5, ui.FACE_REGULAR)
+            }
+            hline(mut v, "rline", t.hairline)
+            v.scroll("scroll", ui.Box { h: .Fill }) { mut v =>
+                v.col("sections", ui.Box { gap: 10.0, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+                    match s.page {
+                        .General => general_page(s, t, mut v, inner)
+                        .Providers => providers_page(s, t, mut v, inner)
+                        .Servers => servers_page(s, t, mut v, inner)
+                        .Skills => skills_page(s, t, mut v, inner)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn theme_card(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, sample_bg: u32, sample_fg: u32, sample_line: u32, on: bool, width: f32, move msg: app.Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { t.popover } else { t.bg }), border: .Some(if on { t.ring } else { t.border }), border_w: 1.0, radius: 10.0
+        hover_bg: .Some(t.hover)
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 66.0 }, justify: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        let sw = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(sample_bg, 1.0)), border: .Some(ui.Color.from_rgb(sample_line, 1.0)), border_w: 1.0, radius: 6.0 })
+        v.col("sw", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 20.0 }, gap: 3.0, pad: ui.Insets { left: 5.0, top: 4.0 }, style: sw }) { mut v =>
+            let a = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(sample_fg, 1.0)), radius: 2.0 })
+            v.rect("a", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 3.0 }, style: a })
+            let b = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0285FF, 1.0)), radius: 2.0 })
+            v.rect("b", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 3.0 }, style: b })
+        }
+        say(mut v, "l", label, if on { t.fg } else { t.muted_fg }, 12.5, ui.FACE_MEDIUM)
+    }
+}
+
+fn shortcut_row(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, keys: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        say(mut v, "l", label, t.fg, 13.0, ui.FACE_REGULAR)
+        v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+        say(mut v, "k", keys, t.muted_fg, 11.0, ui.FACE_MONO)
+    }
+}
+
+fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32) {
+    let claude = if s.claude == 1 { "Connected" } else if s.claude == 2 { "Not connected" } else { "Checking…" }
+    let good = s.claude == 1
+    let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col("account", ui.Box { w: .Fixed { pt: inner }, gap: 10.0, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+        v.row("row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            say(mut v, "dot", "●", if good { t.add } else if s.claude == 2 { t.warn_fg } else { t.muted_fg }, 8.5, ui.FACE_REGULAR)
+            v.col("txt", ui.Box { w: .Fixed { pt: inner - 120.0 }, gap: 2.0 }) { mut v =>
+                say(mut v, "n", "Claude", t.fg, 13.5, ui.FACE_SEMIBOLD)
+                para(mut v, "d", "Runs the official Claude Code program on this PC. You sign in there; Tarocco never sees your credentials.", inner - 120.0, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
+            }
+            v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+            say(mut v, "st", claude, if good { t.add } else { t.muted_fg }, 12.0, ui.FACE_REGULAR)
+        }
+        v.row("act", ui.Box { justify: .End }) { mut v =>
+            button(t, mut v, "signin", if good { "Reconnect" } else { "Connect" }, !good, .B(.SignInClaude))
+        }
+    }
+    say(mut v, "secl", "Appearance", t.muted_fg, 11.5, ui.FACE_MEDIUM)
+    let tw = (inner - 16.0) / 3.0
+    v.row("themes", ui.Box { gap: 8.0 }) { mut v =>
+        theme_card(t, mut v, "system", "System", 0xF1F2F3, 0x62656B, 0xE0E2E5, s.settings.theme == "system", tw, .B(.SetTheme(.System)))
+        theme_card(t, mut v, "light", "Light", 0xFAFAFB, 0x1F2124, 0xE0E2E5, s.settings.theme == "light", tw, .B(.SetTheme(.Light)))
+        theme_card(t, mut v, "dark", "Dark", 0x17181A, 0xF2F3F4, 0x3A3C40, s.settings.theme == "dark", tw, .B(.SetTheme(.Dark)))
+    }
+    say(mut v, "seck", "Shortcuts", t.muted_fg, 11.5, ui.FACE_MEDIUM)
+    let keys = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 10.0 })
+    v.col("shortcuts", ui.Box { w: .Fixed { pt: inner }, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }, style: keys }) { mut v =>
+        shortcut_row(t, mut v, "s1", "Commands", "Ctrl+K")
+        shortcut_row(t, mut v, "s2", "New thread", "Ctrl+N")
+        shortcut_row(t, mut v, "s3", "Toggle sidebar", "Ctrl+B")
+        shortcut_row(t, mut v, "s4", "Change model", "Ctrl+Shift+I")
+        shortcut_row(t, mut v, "s5", "Change mode", "Ctrl+Shift+M")
+        shortcut_row(t, mut v, "s6", "Chat / Diff", "Ctrl+Shift+D")
+    }
+}
+
+fn providers_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32) {
+    for p in contract.http_providers() { provider_card(s, t, mut v, p, inner) }
+    para(mut v, "note", "Claude uses your Claude Code sign-in; reconnect it from General.", inner, t.muted_fg, 12.0, ui.FACE_REGULAR, 3)
+}
 /// A button of a dialog, with a ring while it has the keyboard: `pkg/ui` draws none by itself
 /// after a click.
 fn dialog_button(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, label: str, solid: bool, field: app.Field, move msg: app.Msg) {
@@ -729,14 +925,14 @@ fn confirm_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
 
 fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) {
     let vp = ui.Size { w: v.width(), h: v.height() }
-    let side: f32 = if s.sidebar { SIDEBAR + 1.0 } else { 0.0 }
-    let content = vp.w - side
+    let side: f32 = if s.sidebar { SIDEBAR } else { 0.0 }
+    let content = vp.w - side - 10.0
     let menu = p == .Models || p == .Modes
     // Menus sit just above the composer; dialogs are centred under a veil.
     let left = side + std.num.max<f32>(16.0, (content - COLUMN) / 2.0) + 8.0
     let lines = app.wrap(s.composer.text, std.num.min<f32>(COLUMN, content - 32.0) - 40.0, { piece => v.measure_text(piece, font(15.0, ui.FACE_REGULAR)) }).len()
     let above = 72.0 + std.num.max<f32>(40.0, std.num.min<u64>(lines, 8).to_f32() * LINE + 8.0)
-    let width: f32 = if menu { if p == .Models { 288.0 } else { 320.0 } } else if p == .Palette || p == .Settings { 560.0 } else { 440.0 }
+    let width: f32 = if menu { if p == .Models { 300.0 } else { 320.0 } } else if p == .Settings { std.num.min<f32>(680.0, std.num.max<f32>(540.0, vp.w - 32.0)) } else if p == .Palette { 580.0 } else { 440.0 }
     let veil = v.style(ui.Style { overlay: true, bg: .Some(if menu { ui.Color.from_rgb(0x000000, 0.0) } else { ui.Color.from_rgb(0x000000, 0.35) }) })
     let pad = if menu { ui.Insets { left, top: 0.0, right: 0.0, bottom: above } }
         else if p == .Palette { ui.Insets { left: 0.0, top: vp.h * 0.18, right: 0.0, bottom: 0.0 } }
@@ -746,7 +942,10 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
         align: if menu { .Start } else { .Center }
         justify: if menu { .End } else if p == .Palette { .Start } else { .Center }
     }) { mut v =>
-        let panel = v.style(ui.Style { bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: if p == .Palette { 20.0 } else { 12.0 } })
+        let panel = v.style(ui.Style {
+            bg: .Some(t.popover), border: .Some(t.border), border_w: 1.0, radius: 14.0, clip_children: true
+            shadow_blur: 36.0, shadow_dy: 10.0, shadow_alpha: if t.dark { 0.5 } else { 0.18 }
+        })
         let inner = if menu { ui.Insets.all(6.0) } else { ui.Insets.zero() }
         v.col("panel", ui.Box { w: .Fixed { pt: width }, pad: inner, style: panel }) { mut v =>
             match p {
@@ -779,29 +978,36 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
 pub fn view(s: app.State, mut v: ui.View<app.Msg>) {
     let t = app.tokens(s.dark())
     // `width()`, not `vp()`: a resize must rebuild the fixed widths below.
-    let side: f32 = if s.sidebar { SIDEBAR + 1.0 } else { 0.0 }
-    let width = v.width() - side
-    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg) })
+    let side: f32 = if s.sidebar { SIDEBAR } else { 0.0 }
+    let outer = v.width() - side
+    let width = outer - 10.0
+    let root = v.style(ui.Style { bg: .Some(t.sidebar), color: .Some(t.fg) })
     v.stack("app", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.row("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if s.sidebar { sidebar(s, t, mut v) }
-            v.col("content", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
-                header(s, t, mut v, width)
-                match s.tab {
-                    .Chat => match s.thread(s.current) {
-                        .Some(i) if !s.threads[i].messages.is_empty() => thread_view(s, t, mut v, i, width)
-                        _ => if app.unanswered(s).is_empty() { welcome(s, t, mut v) } else {
-                            let column = std.num.min<f32>(COLUMN, width - 32.0)
-                            v.scroll("declared", ui.Box { h: .Fill }) { mut v =>
-                                v.col("wrap", ui.Box { align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-                                    server_card(s, t, mut v, "card", app.unanswered(s)[0], column)
+            v.col("content", ui.Box { w: .Fixed { pt: outer }, h: .Fill, pad: ui.Insets { left: 0.0, top: 8.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+                let pane = v.style(ui.Style {
+                    bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 14.0, clip_children: true
+                    shadow_blur: if t.dark { 22.0 } else { 18.0 }, shadow_dy: 4.0, shadow_alpha: if t.dark { 0.35 } else { 0.07 }
+                })
+                v.col("pane", ui.Box { w: .Fill, h: .Fill, style: pane }) { mut v =>
+                    header(s, t, mut v, width)
+                    match s.tab {
+                        .Chat => match s.thread(s.current) {
+                            .Some(i) if !s.threads[i].messages.is_empty() => thread_view(s, t, mut v, i, width)
+                            _ => if app.unanswered(s).is_empty() { welcome(s, t, mut v) } else {
+                                let column = std.num.min<f32>(COLUMN, width - 32.0)
+                                v.scroll("declared", ui.Box { h: .Fill }) { mut v =>
+                                    v.col("wrap", ui.Box { align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+                                        server_card(s, t, mut v, "card", app.unanswered(s)[0], column)
+                                    }
                                 }
                             }
                         }
+                        .Diff => diff_view(s, t, mut v, width)
                     }
-                    .Diff => diff_view(s, t, mut v, width)
+                    composer(s, t, mut v, width)
                 }
-                composer(s, t, mut v, width)
             }
         }
         if s.popup is .Some(p) { popup(s, t, mut v, p) }

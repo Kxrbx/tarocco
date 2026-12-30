@@ -75,17 +75,17 @@ pub fn message_text(m: contract.Message) -> str {
 
 priv fn copy_row(mut v: ui.View<blocks.Msg>, p: blocks.Pal, justify: ui.Justify, move text: str) {
     if text.is_empty() { return }
-    v.row("copy", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify }) { mut v =>
+    v.row("copy", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, justify }) { mut v =>
         button(mut v, "c", "Copy", p, .Ghost, blocks.Msg.Copy(text))
     }
 }
 
 priv fn user_bubble(mut v: ui.View<blocks.Msg>, p: blocks.Pal, m: contract.Message, width: f32) {
     let text = message_text(m)
-    let bubble = boxed(mut v, p.muted, 16.0)
-    let st = v.style(ui.Style { color: .Some(p.fg), font: ui.Font { size_pt: BODY, line_height: LINE } })
-    v.row("u", ui.Box { justify: .End }) { mut v =>
-        v.col("b", ui.Box { w: .Hug, max_w: width - 72.0, pad: ui.Insets.xy(16.0, 10.0), style: bubble }) { mut v =>
+    let bubble = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+    let st = v.style(ui.Style { color: .Some(p.fg), font: ui.Font { size_pt: 14.0, line_height: 22.0 } })
+    v.row("u", ui.Box { justify: .End, pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("b", ui.Box { w: .Hug, max_w: width - 72.0, pad: ui.Insets.xy(14.0, 9.0), style: bubble }) { mut v =>
             v.text("t", text, st)
         }
     }
@@ -94,7 +94,7 @@ priv fn user_bubble(mut v: ui.View<blocks.Msg>, p: blocks.Pal, m: contract.Messa
 pub fn message(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, m: contract.Message) {
     let width = column_width(v.width())
     let rev = message_rev(c, id, m)
-    v.col_rev(id, rev, ui.Box { max_w: width, gap: 6.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+    v.col_rev(id, rev, ui.Box { max_w: width, gap: 4.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
         let p = pal(c.dark)
         match m.role {
             .User => {
@@ -113,8 +113,11 @@ pub fn message(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, m: contract.M
 pub fn permission(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ask: blocks.Ask) {
     let p = pal(c.dark)
     let width = column_width(v.width())
-    let frame = framed(mut v, p.card, p.border, 20.0)
-    v.col(ask.request, ui.Box { max_w: width, gap: 12.0, pad: ui.Insets.all(17.0), style: frame }) { mut v =>
+    let frame = v.style(ui.Style {
+        bg: .Some(p.card), border: .Some(p.border), border_w: 1.0, radius: 14.0, clip_children: true
+        shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: if c.dark { 0.35 } else { 0.10 }
+    })
+    v.col(ask.request, ui.Box { max_w: width, gap: 12.0, pad: ui.Insets.all(16.0), style: frame }) { mut v =>
         card(c, mut v, p, ask, width)
     }
 }

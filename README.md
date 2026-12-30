@@ -66,7 +66,7 @@ Third-party parts keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](TH
 
 ## Credits
 
-The interface is a rewrite in Blood of ideas and values from [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The interface is a rewrite in Blood of ideas and values from [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT) and [Beautiful UI](https://beautifului.dev) (MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Tarocco is an independent project. It is not affiliated with or endorsed by Anthropic, OpenCode, OpenGateway, assistant-ui or the Blood project. Product names belong to their owners.
 
