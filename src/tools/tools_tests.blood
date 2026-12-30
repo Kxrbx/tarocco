@@ -510,6 +510,9 @@ test "DPAPI round trip with a made-up value" {
             assert load_key(.OpenGateway) == ""
             assert save_key(.OpenGateway, made_up)
             assert load_key(.OpenGateway) == made_up && load_key(.OpenCodeGo) == ""
+            assert save_key(.OpenAI, "made-up-openai")
+            assert load_key(.OpenAI) == "made-up-openai" && load_key(.Groq) == "" && load_key(.Gemini) == ""
+            assert exists("$root\\appdata\\BloodAgent\\key-openai.bin")
             let sealed = std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of())
             assert !sealed.contains("not-a-real-key")
             assert save_key(.OpenGateway, "") && !exists(file)

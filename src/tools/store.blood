@@ -59,17 +59,9 @@ priv fn defaults() -> tools.Settings {
     Settings { provider: .Claude, model: "sonnet", mode: .Manual, theme: "system", gateway_url: DEFAULT_GATEWAY, projects: [], trusted: [] }
 }
 
-priv fn provider_name(p: contract.Provider) -> str {
-    match p {
-        .Claude => "claude"
-        .OpenCodeGo => "opencode_go"
-        .OpenGateway => "open_gateway"
-    }
-}
+priv fn provider_name(p: contract.Provider) -> str { contract.provider_slug(p) }
 
-priv fn provider_from(s: str) -> contract.Provider {
-    if s == "opencode_go" { .OpenCodeGo } else if s == "open_gateway" { .OpenGateway } else { .Claude }
-}
+priv fn provider_from(s: str) -> contract.Provider { contract.provider_from_slug(s) }
 
 priv fn mode_name(m: contract.Mode) -> str {
     match m {

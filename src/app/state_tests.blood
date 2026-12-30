@@ -158,13 +158,13 @@ test "search ignores case and accents, grouping follows the project order" {
 test "a saved key leaves the field and only web links open" {
     provide { std.sys.SystemFs } {
         let s = fresh()
-        let _ = app.update(mut s, .Input { field: .GoKey, op: .Insert("secret-value") })
-        let _ = app.update(mut s, .Input { field: .GoKey, op: .SelectAll })
-        let _ = app.update(mut s, .Input { field: .GoKey, op: .Copy })
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenCodeGo), op: .Insert("secret-value") })
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenCodeGo), op: .SelectAll })
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenCodeGo), op: .Copy })
         assert s.clip_out is .None
         let out = app.apply(mut s, .SaveKey(.OpenCodeGo))
-        assert s.go_key.text == ""
-        assert s.go_key.undo.len() == 0
+        assert app.key_edit_of(s, .OpenCodeGo).text == ""
+        assert app.key_edit_of(s, .OpenCodeGo).undo.len() == 0
         let saved = false
         for a in out { if a is .SaveKey { provider: _, key } { saved = key == "secret-value" } }
         assert saved
@@ -477,4 +477,23 @@ test "trust taken back in the settings file starts and resumes nothing" {
 fn starts(actions: Vec<app.Action>) -> bool {
     for a in actions { if a is .Start { .. } || a is .Tell { cmd: .Send(_), .. } { return true } }
     false
+}
+
+
+test "an API key field belongs to each HTTP provider" {
+    provide { std.sys.SystemFs } {
+        let s = fresh()
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenAI), op: .Insert("sk-openai") })
+        assert app.key_edit_of(s, .OpenAI).text == "sk-openai" && app.key_edit_of(s, .Gemini).text == ""
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenAI), op: .SelectAll })
+        let _ = app.update(mut s, .Input { field: .ApiKey(.OpenAI), op: .Copy })
+        assert s.clip_out is .None
+        let out = app.apply(mut s, .SaveKey(.OpenAI))
+        assert app.key_edit_of(s, .OpenAI).text == ""
+        let saved = false
+        for a in out { if a is .SaveKey { provider: p, key } { saved = p == .OpenAI && key == "sk-openai" } }
+        assert saved
+        assert app.update(mut s, .Input { field: .ApiKey(.Groq), op: .Submit }).len() == 0
+        assert app.has_key(s, .OpenAI) == false && app.has_key(s, .Groq) == false
+    }
 }

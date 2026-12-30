@@ -18,7 +18,7 @@ pub enum Req {
 }
 
 pub enum Rep {
-    Models { list: Vec<contract.Model>, has_go: bool, has_gateway: bool }
+    Models { list: Vec<contract.Model>, keys: Vec<contract.Provider> }
     Claude(bool)
     /// `problem` says why the diff of a repository is empty, "" when nothing is wrong.
     Diff { cwd: str, diff: str, problem: str }
@@ -43,13 +43,21 @@ fn engine_worker(jobs: std.sync.Channel<contract.Job>, cmds: std.sync.Channel<co
 fn serve(req: app.Req, demo: bool) -> app.Rep needs { std.sys.Fs, std.sys.Env, std.sys.Process, net.Http, tools.Dpapi } {
     match req {
         .Models(url) => {
-            if demo { return .Models { list: app.demo_models(), has_go: true, has_gateway: false } }
-            let go = tools.load_key(.OpenCodeGo)
-            let gateway = tools.load_key(.OpenGateway)
+            if demo {
+                let keys: Vec<contract.Provider> = [.OpenCodeGo]
+                return .Models { list: app.demo_models(), keys: move keys }
+            }
             let list: Vec<contract.Model> = []
-            if !go.is_empty() { for m in llm.models(.OpenCodeGo, app.OPENCODE_URL, go) { list.push(m.clone()) } }
-            if !gateway.is_empty() && app.valid_base_url(url) { for m in llm.models(.OpenGateway, url, gateway) { list.push(m.clone()) } }
-            .Models { list: move list, has_go: !go.is_empty(), has_gateway: !gateway.is_empty() }
+            let keys: Vec<contract.Provider> = []
+            for provider in contract.http_providers() {
+                let key = tools.load_key(provider)
+                if key.is_empty() { continue }
+                let base: str = if provider is .OpenGateway { url.clone() } else { "" }
+                if provider is .OpenGateway && !app.valid_base_url(base) { continue }
+                keys.push(provider)
+                for m in llm.models(provider, base, key) { list.push(m.clone()) }
+            }
+            .Models { list: move list, keys: move keys }
         }
         .ClaudeStatus => .Claude(demo || claude.signed_in())
         .Extras { cwd, trusted } => {
@@ -88,10 +96,9 @@ fn complain(mut s: app.State, text: str) {
 fn on_rep(mut s: app.State, move rep: app.Rep, mut out: Vec<app.Action>) {
     if s.pending > 0 { s.pending -= 1 }
     match move rep {
-        .Models { list, has_go, has_gateway } => {
+        .Models { list, keys } => {
             s.models = list.clone()
-            s.has_go = has_go
-            s.has_gateway = has_gateway
+            s.key_has = keys.clone()
         }
         .Claude(ok) => s.claude = if ok { 1 } else { 2 }
         .Diff { cwd, diff, problem } => if s.thread(s.current) is .Some(i) && s.threads[i].cwd == cwd {
@@ -188,7 +195,7 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
             .Paste(field) => s.clip_in = .Some(field)
             .OpenUrl(url) => app.Native.open_url(std.bytes.of_str(url))
             .SaveKey { provider, key } => {
-                let name = if provider == .OpenCodeGo { "gokey" } else { "gwkey" }
+                let name = "key-${contract.provider_slug(provider)}"
                 // An empty key removes the saved one.
                 let removed = key.is_empty()
                 let ok = s.demo || tools.save_key(provider, key)
@@ -197,7 +204,7 @@ fn perform(mut s: app.State, move actions: Vec<app.Action>, jobs: [std.sync.Chan
             .Focus(at) => cmds.focus(match at {
                 .Composer => app.composer_id()
                 .Palette => app.panel_id().child("head").child("q")
-                .GoKey => app.panel_id().child("body").child("sections").child("gokey-box").child("gokey")
+                .ApiKey(provider) => app.panel_id().child("body").child("sections").child("key-${contract.provider_slug(provider)}-box").child("key-${contract.provider_slug(provider)}")
                 .DialogCancel => app.panel_id().child("actions").child("cancel")
                 .Rename(id) => app.rename_id(id)
                 .Page => app.panel_id().child("pages").child(app.page_key(s.page))

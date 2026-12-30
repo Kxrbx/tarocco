@@ -17,7 +17,7 @@ pub enum Msg {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Field { Composer, GoKey, GatewayKey, Cancel, Confirm, Vars, Config }
+pub enum Field { Composer, ApiKey(contract.Provider), Cancel, Confirm, Vars, Config }
 
 /// An edit of one of our own text areas.
 pub enum Op {
@@ -60,7 +60,7 @@ pub enum Action {
 }
 
 @derive(Eq, Show)
-pub enum FocusAt { Composer, Palette, GoKey, DialogCancel, Rename(str), Page }
+pub enum FocusAt { Composer, Palette, ApiKey(contract.Provider), DialogCancel, Rename(str), Page }
 
 /// A revert waiting for the user because it deletes a file.
 pub struct Revert { cwd: str, file: str, hunk: u64, seen: str }
@@ -105,7 +105,6 @@ pub const EXITED: str = "\u{1}exit"
 /// Seconds between two saves of a reply that is still being received.
 pub const SAVE_EVERY: i64 = 3
 
-pub const OPENCODE_URL: str = "https://opencode.ai/inference/go/openai/v1"
 
 pub struct State {
     demo: bool = false
@@ -122,10 +121,8 @@ pub struct State {
     search: str = ""
     composer: app.Editor = app.Editor {}
     focus: Option<app.Field> = .None
-    go_key: app.Editor = app.Editor {}
-    gateway_key: app.Editor = app.Editor {}
-    has_go: bool = false
-    has_gateway: bool = false
+    key_edits: Vec<app.KeyEdit> = []
+    key_has: Vec<contract.Provider> = []
     saved: str = ""
     palette: str = ""
     palette_ix: u64 = 0
@@ -181,9 +178,13 @@ pub struct State {
     slash_off: str = ""
 }
 
+/// One API key field, for one HTTP provider.
+pub struct KeyEdit { provider: contract.Provider, edit: app.Editor }
+
 pub fn State.new(move settings: tools.Settings) -> app.State {
     let s = app.State { settings }
     for _ in 0..app.SLOTS { s.engines.push(app.Engine {}) }
+    for p in contract.http_providers() { s.key_edits.push(app.KeyEdit { provider: p, edit: app.Editor {} }) }
     s
 }
 
@@ -380,12 +381,21 @@ pub fn valid_base_url(url: str) -> bool {
     false
 }
 
-pub fn provider_name(p: contract.Provider) -> str {
-    match p {
-        .Claude => "Claude"
-        .OpenCodeGo => "OpenCode Go"
-        .OpenGateway => "Open Gateway"
-    }
+pub fn provider_name(p: contract.Provider) -> str { contract.provider_label(p) }
+
+fn key_ix(s: app.State, p: contract.Provider) -> Option<u64> {
+    for i in 0..s.key_edits.len() { if s.key_edits[i].provider == p { return .Some(i) } }
+    .None
+}
+
+/// A copy of the key field of `p` for drawing.
+pub fn key_edit_of(s: app.State, p: contract.Provider) -> app.Editor {
+    if app.key_ix(s, p) is .Some(i) { s.key_edits[i].edit.clone() } else { app.Editor {} }
+}
+
+pub fn has_key(s: app.State, p: contract.Provider) -> bool {
+    for k in s.key_has { if k == p { return true } }
+    false
 }
 
 pub fn mode_name(m: contract.Mode) -> str {
@@ -822,8 +832,8 @@ fn send_message(mut s: app.State, mut out: Vec<app.Action>) needs { std.sys.Fs }
                     session: s.threads[i].session.clone()
                     base_url: match provider {
                         .Claude => ""
-                        .OpenCodeGo => app.OPENCODE_URL.clone()
                         .OpenGateway => s.settings.gateway_url.clone()
+                        _ => ""
                     }
                     key: "", history: move history
                 }
@@ -874,8 +884,7 @@ fn close_popup(mut s: app.State, mut out: Vec<app.Action>) {
         s.form = app.ServerForm {}
         if app.valid_base_url(s.settings.gateway_url) { out.push(.SaveSettings) }
         out.push(.Models)
-        s.go_key.clear()
-        s.gateway_key.clear()
+        for i in 0..s.key_edits.len() { s.key_edits[i].edit.clear() }
         s.saved = ""
     }
     s.popup = .None
@@ -895,7 +904,7 @@ fn open_popup(mut s: app.State, p: blocks.Popup, mut out: Vec<app.Action>) {
         .Settings => {
             out.push(.ClaudeStatus)
             out.push(.Extras(app.here(s)))
-            out.push(.Focus(if s.page == .General { .GoKey } else { .Page }))
+            out.push(.Focus(if s.page == .General { .ApiKey(.OpenCodeGo) } else { .Page }))
         }
         _ => {}
     }
@@ -1088,28 +1097,23 @@ pub fn apply(mut s: app.State, move msg: blocks.Msg) -> Vec<app.Action> needs { 
             out.push(.Copy(text.clone()))
         }
         .OpenLink(url) => if app.web_url(url) { out.push(.OpenUrl(url.clone())) }
-        .SetKey { provider, key } => {
-            if provider == .OpenCodeGo {
-                s.go_key.clear()
-                s.go_key.insert(key)
-            } else {
-                s.gateway_key.clear()
-                s.gateway_key.insert(key)
-            }
+        .SetKey { provider, key } => if app.key_ix(s, provider) is .Some(i) {
+            s.key_edits[i].edit.clear()
+            s.key_edits[i].edit.insert(key)
         }
-        .SaveKey(provider) => {
-            let key = if provider == .OpenCodeGo { s.go_key.text.trim() } else { s.gateway_key.text.trim() }
+        .SaveKey(provider) => if app.key_ix(s, provider) is .Some(i) {
+            let key: str = s.key_edits[i].edit.text.trim().clone()
             if !key.is_empty() {
                 // The field is emptied here: the key leaves the state with this action.
-                if provider == .OpenCodeGo { s.go_key.clear() } else { s.gateway_key.clear() }
+                s.key_edits[i].edit.clear()
                 out.push(.SaveKey { provider, key })
-                if app.valid_base_url(s.settings.gateway_url) { out.push(.SaveSettings) }
+                if provider == .OpenGateway && app.valid_base_url(s.settings.gateway_url) { out.push(.SaveSettings) }
                 out.push(.Models)
                 restart(mut s, false, mut out)
             }
         }
         .RemoveKey(provider) => {
-            if provider == .OpenCodeGo { s.go_key.clear() } else { s.gateway_key.clear() }
+            if app.key_ix(s, provider) is .Some(i) { s.key_edits[i].edit.clear() }
             out.push(.SaveKey { provider, key: "" })
             out.push(.Models)
             restart(mut s, false, mut out)
@@ -1185,8 +1189,7 @@ pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
                 }
                 return match field {
                     .Composer => app.apply(mut s, .Send)
-                    .GoKey => app.apply(mut s, .SaveKey(.OpenCodeGo))
-                    .GatewayKey => app.apply(mut s, .SaveKey(.OpenGateway))
+                    .ApiKey(provider) => app.apply(mut s, .SaveKey(provider))
                     // Dialog buttons only report focus; the two others took their new line above.
                     .Cancel | .Confirm | .Vars | .Config => []
                 }
@@ -1197,8 +1200,9 @@ pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
             let typed = s.composer.text.clone()
             match field {
                 .Composer => edit(mut s.composer, field, move op, mut s.clip_out, mut s.clip_in, mut out)
-                .GoKey => edit(mut s.go_key, field, move op, mut s.clip_out, mut s.clip_in, mut out)
-                .GatewayKey => edit(mut s.gateway_key, field, move op, mut s.clip_out, mut s.clip_in, mut out)
+                .ApiKey(provider) => if app.key_ix(s, provider) is .Some(i) {
+                    edit(mut s.key_edits[i].edit, field, move op, mut s.clip_out, mut s.clip_in, mut out)
+                }
                 .Cancel | .Confirm => {}
                 .Vars => edit(mut s.form.vars, field, move op, mut s.clip_out, mut s.clip_in, mut out)
                 // What was reviewed is no longer what the field says.
@@ -1219,7 +1223,7 @@ pub fn update(mut s: app.State, move msg: app.Msg) -> Vec<app.Action> needs { st
 
 fn edit(mut e: app.Editor, field: app.Field, move op: app.Op, mut clip_out: Option<str>, mut clip_in: Option<app.Field>, mut out: Vec<app.Action>) {
     // A saved or typed key never leaves its field through the clipboard.
-    let secret = field == .GoKey || field == .GatewayKey
+    let secret = field is .ApiKey(_)
     match move op {
         .Insert(t) => e.insert(t)
         .Compose(t) => e.compose = t.clone()
@@ -1246,8 +1250,7 @@ fn edit(mut e: app.Editor, field: app.Field, move op: app.Op, mut clip_out: Opti
 pub fn paste(mut s: app.State, field: app.Field, text: str) {
     match field {
         .Composer => s.composer.insert(text)
-        .GoKey => s.go_key.insert(text.trim())
-        .GatewayKey => s.gateway_key.insert(text.trim())
+        .ApiKey(provider) => if app.key_ix(s, provider) is .Some(i) { s.key_edits[i].edit.insert(text.trim()) }
         .Vars => s.form.vars.insert(text)
         .Config => {
             s.form.config.insert(text)

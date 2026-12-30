@@ -208,7 +208,7 @@ fn run(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, selected: bo
 fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, focused: bool, hint: str, width: f32, rows: u64, size: f32, menu: bool) {
     let f = font(size, ui.FACE_REGULAR)
     // A key is drawn as dots, its caret always at the end.
-    let secret = field == .GoKey || field == .GatewayKey
+    let secret = field is .ApiKey(_)
     let shown = if secret { std.text.repeat("•", std.num.min<u64>(std.text.char_count(e.text), 40)) } else { e.text.clone() }
     let caret = if secret { shown.len } else { e.caret }
     let lines = app.wrap(shown, width - 24.0, { piece => v.measure_text(piece, f) })
@@ -546,7 +546,7 @@ fn models_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     let list = app.all_models(s)
     v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min<f32>(360.0, list.len().to_f32() * 32.0 + 72.0) } }) { mut v =>
         v.col("items", ui.Box {}) { mut v =>
-            for p in [contract.Provider.Claude, contract.Provider.OpenCodeGo, contract.Provider.OpenGateway] {
+            for p in contract.providers() {
                 let any = false
                 for m in list { if m.provider == p { any = true } }
                 if !any { continue }
@@ -606,9 +606,10 @@ fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
     }
 }
 
-fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, field: app.Field, saved: bool, width: f32) {
-    let e = if field == .GoKey { s.go_key.clone() } else { s.gateway_key.clone() }
-    let provider: contract.Provider = if field == .GoKey { .OpenCodeGo } else { .OpenGateway }
+fn key_field(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, provider: contract.Provider, saved: bool, width: f32) {
+    let key = "key-${contract.provider_slug(provider)}"
+    let field = app.Field.ApiKey(provider)
+    let e = app.key_edit_of(s, provider)
     let focused = s.focus == .Some(field)
     let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if focused { t.ring } else { t.border }), border_w: 1.0, radius: 8.0 })
     let hint = if saved { "Key saved, paste another to replace it" } else { "Paste your API key" }
@@ -664,18 +665,21 @@ fn general_page(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, inner: f32
     let claude = if s.claude == 1 { "Connected" } else if s.claude == 2 { "Not connected" } else { "Checking…" }
     status(t, mut v, "claude", "Claude", claude, s.claude == 1)
     button(t, mut v, "signin", "Connect", s.claude != 1, .B(.SignInClaude))
-    hline(mut v, "l1", t.hairline)
-    status(t, mut v, "go", "OpenCode Go", if s.has_go { "Key saved" } else { "No key" }, s.has_go)
-    key_field(s, t, mut v, "gokey", .GoKey, s.has_go, inner)
-    hline(mut v, "l2", t.hairline)
-    status(t, mut v, "gw", "Open Gateway", if s.has_gateway { "Key saved" } else { "No key" }, s.has_gateway)
-    say(mut v, "urll", "Address", t.muted_fg, 12.0, ui.FACE_REGULAR)
-    search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
-    if !app.valid_base_url(s.settings.gateway_url) {
-        say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+    hline(mut v, "l-claude", t.hairline)
+    for p in contract.http_providers() {
+        let slug = contract.provider_slug(p)
+        let has = app.has_key(s, p)
+        status(t, mut v, "st-${slug}", contract.provider_label(p), if has { "Key saved" } else { "No key" }, has)
+        if p is .OpenGateway {
+            say(mut v, "urll", "Address", t.muted_fg, 12.0, ui.FACE_REGULAR)
+            search_box(t, mut v, "url", "Open Gateway address", s.settings.gateway_url, { move url => .B(.SetBaseUrl(url)) })
+            if !app.valid_base_url(s.settings.gateway_url) {
+                say(mut v, "bad", "Address rejected: https:// is required (http only for localhost).", t.destructive, 12.0, ui.FACE_REGULAR)
+            }
+        }
+        key_field(s, t, mut v, p, has, inner)
+        hline(mut v, "l-${slug}", t.hairline)
     }
-    key_field(s, t, mut v, "gwkey", .GatewayKey, s.has_gateway, inner)
-    hline(mut v, "l3", t.hairline)
     say(mut v, "themel", "Theme", t.fg, 14.0, ui.FACE_SEMIBOLD)
     v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
         button(t, mut v, "system", "System", s.settings.theme == "system", .B(.SetTheme(.System)))

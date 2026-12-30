@@ -6,6 +6,88 @@ pub enum Provider {
     Claude
     OpenCodeGo
     OpenGateway
+    OpenAI
+    Gemini
+    XAI
+    DeepSeek
+    Mistral
+    Groq
+    OpenRouter
+}
+
+/// Display name of a provider.
+pub fn provider_label(p: contract.Provider) -> str {
+    match p {
+        .Claude => "Claude"
+        .OpenCodeGo => "OpenCode Go"
+        .OpenGateway => "Open Gateway"
+        .OpenAI => "OpenAI"
+        .Gemini => "Google Gemini"
+        .XAI => "xAI"
+        .DeepSeek => "DeepSeek"
+        .Mistral => "Mistral"
+        .Groq => "Groq"
+        .OpenRouter => "OpenRouter"
+    }
+}
+
+/// Stable name for settings files and key files. Never rename an existing one.
+pub fn provider_slug(p: contract.Provider) -> str {
+    match p {
+        .Claude => "claude"
+        .OpenCodeGo => "opencode_go"
+        .OpenGateway => "open_gateway"
+        .OpenAI => "openai"
+        .Gemini => "gemini"
+        .XAI => "xai"
+        .DeepSeek => "deepseek"
+        .Mistral => "mistral"
+        .Groq => "groq"
+        .OpenRouter => "openrouter"
+    }
+}
+
+/// Unknown names read as Claude, the sign-in based provider.
+pub fn provider_from_slug(s: str) -> contract.Provider {
+    if s == "opencode_go" { return .OpenCodeGo }
+    if s == "open_gateway" { return .OpenGateway }
+    if s == "openai" { return .OpenAI }
+    if s == "gemini" { return .Gemini }
+    if s == "xai" { return .XAI }
+    if s == "deepseek" { return .DeepSeek }
+    if s == "mistral" { return .Mistral }
+    if s == "groq" { return .Groq }
+    if s == "openrouter" { return .OpenRouter }
+    .Claude
+}
+
+/// Default API address. Every provider except Open Gateway and Claude is fixed at compile time,
+/// so a key can never be sent to another host.
+pub fn provider_base(p: contract.Provider) -> str {
+    match p {
+        .Claude => ""
+        .OpenCodeGo => "https://opencode.ai/inference/go/openai/v1"
+        .OpenGateway => "https://apis.opengateway.ai/v1"
+        .OpenAI => "https://api.openai.com/v1"
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta/openai"
+        .XAI => "https://api.x.ai/v1"
+        .DeepSeek => "https://api.deepseek.com"
+        .Mistral => "https://api.mistral.ai/v1"
+        .Groq => "https://api.groq.com/openai/v1"
+        .OpenRouter => "https://openrouter.ai/api/v1"
+    }
+}
+
+/// Every provider, in the order the pickers show them.
+pub fn providers() -> Vec<contract.Provider> {
+    let out: Vec<contract.Provider> = [.Claude, .OpenCodeGo, .OpenGateway, .OpenAI, .Gemini, .XAI, .DeepSeek, .Mistral, .Groq, .OpenRouter]
+    out
+}
+
+/// Providers that use an API key over HTTP (all but Claude, which drives the signed-in CLI).
+pub fn http_providers() -> Vec<contract.Provider> {
+    let out: Vec<contract.Provider> = [.OpenCodeGo, .OpenGateway, .OpenAI, .Gemini, .XAI, .DeepSeek, .Mistral, .Groq, .OpenRouter]
+    out
 }
 
 @derive(Copy, Eq, Show)

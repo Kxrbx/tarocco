@@ -24,10 +24,17 @@ A native Windows desktop app for coding agents, written in [Blood](https://blood
 | Claude | Runs the official Claude Code program installed on your PC. You sign in there; Tarocco never sees your credentials |
 | OpenCode Go | Your own API key |
 | OpenGateway (opengateway.ai) | Your own API key, editable address |
+| OpenAI | Your own API key |
+| Google Gemini | Your own API key |
+| xAI | Your own API key |
+| DeepSeek | Your own API key |
+| Mistral | Your own API key |
+| Groq | Your own API key |
+| OpenRouter | Your own API key |
 
-MCP servers and skills work with all three services.
+MCP servers and skills work with every service.
 
-Keys are encrypted for your Windows account.
+Keys are encrypted for your Windows account. Each key is only ever sent to its own provider's address; only Open Gateway takes an address you can edit.
 
 ## Build
 

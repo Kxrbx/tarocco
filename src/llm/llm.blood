@@ -1,4 +1,5 @@
-/// OpenAI Chat Completions over WinHTTP, SSE and the tool loop, for OpenCode Go and Open Gateway.
+/// OpenAI Chat Completions over WinHTTP, SSE and the tool loop, for the OpenAI-compatible providers
+/// (OpenCode Go, Open Gateway, OpenAI, Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter).
 namespace llm
 
 /// State of one thread's engine.
@@ -27,10 +28,13 @@ struct Engine {
 }
 
 fn provider_base(provider: contract.Provider, base_url: str) -> str {
-    // OpenCode's key only ever goes to OpenCode.
-    let base: str = if provider is .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1" } else { base_url.trim() }
-    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
-    base
+    // Only Open Gateway takes an address from settings; every other key stays on its own host.
+    if provider is .OpenGateway {
+        let base: str = base_url.trim()
+        while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        return base
+    }
+    contract.provider_base(provider)
 }
 
 fn engine_with(job: contract.Job, move hub: servers.Hub) -> llm.Engine {
@@ -594,22 +598,54 @@ fn fetch_text(url: net.Url, headers: str) -> Option<str> needs { net.Http } {
     .None
 }
 
+/// Gemini's native model list (the chat itself goes through its OpenAI-compatible endpoint).
+fn parse_gemini_models(provider: contract.Provider, body: str) -> Vec<contract.Model> {
+    let found: Vec<contract.Model> = []
+    let bytes = std.bytes.of_str(body)
+    try {
+        let data = std.json.Cursor.new(bytes.view_of()).field("models")?
+        while data.next_elem()? is .Some(m) {
+            let name = text_of(m, "name")?
+            let id = if name.starts_with("models/") { name[7..name.len].clone() } else { name.clone() }
+            if id.is_empty() { continue }
+            if m.opt_field("supportedGenerationMethods")? is .Some(list) {
+                if !lists(list, "generateContent")? { continue }
+            }
+            let label = text_of(m, "displayName")?
+            found.push(contract.Model { id, name: if label.is_empty() { name.clone() } else { label }, provider, context: m.u64_or("inputTokenLimit", 0)? })
+        }
+    } catch { _ => {} }
+    found
+}
+
 /// Lists the chat models of an HTTP provider; an empty list when it cannot be reached.
 pub fn models(provider: contract.Provider, base_url: str, key: str) -> Vec<contract.Model> needs { net.Http } {
-    let address: str = base_url.trim()
-    while address.ends_with("/") { address = address[0..address.len() - 1].clone() }
+    let address: str = ""
     let headers: Vec<(str, str)> = []
     match provider {
         .Claude => return []
         // OpenCode's list is public and lives outside the chat base: no key.
         .OpenCodeGo => address = "https://opencode.ai/inference/go/v1"
         // A compatible server of the user's own may want the key even here.
-        .OpenGateway => if !key.trim().is_empty() { headers.push(("Authorization", "Bearer ${key.trim()}")) }
+        .OpenGateway => {
+            let base: str = base_url.trim()
+            while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+            address = base
+            if !key.trim().is_empty() { headers.push(("Authorization", "Bearer ${key.trim()}")) }
+        }
+        .Gemini => {
+            address = "https://generativelanguage.googleapis.com/v1beta"
+            if !key.trim().is_empty() { headers.push(("x-goog-api-key", key.trim().clone())) }
+        }
+        _ => {
+            address = contract.provider_base(provider)
+            if !key.trim().is_empty() { headers.push(("Authorization", "Bearer ${key.trim()}")) }
+        }
     }
     let .Some(url) = net.parse_url("$address/models") else { return [] }
     let .Some(head) = net.header_block(headers) else { return [] }
     match fetch_text(url, head) {
-        .Some(body) => parse_models(provider, body)
+        .Some(body) => if provider is .Gemini { parse_gemini_models(provider, body) } else { parse_models(provider, body) }
         .None => []
     }
 }
