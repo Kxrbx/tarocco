@@ -21,7 +21,7 @@ fn diff_lines<Msg>(mut v: ui.View<Msg>, ix: u64, p: blocks.Pal, rows: Vec<blocks
         spoken.push("\n")
         let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: line.len(), tone: .Plain }]
         let before = wrapped.len()
-        mono_rows(line, spans, cols, mut wrapped)
+        mono_rows(line, spans, cols, { ch => cells(mut v, ch, adv, 12.0) }, mut wrapped)
         first.push(before)
         for _ in before..wrapped.len() { owner.push(r) }
     }

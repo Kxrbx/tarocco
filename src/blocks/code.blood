@@ -49,6 +49,47 @@ pub fn visible(s: str) -> str { marked(s, false) }
 /// `visible` for what is about to run: look-alike blanks and joiners are marked too.
 pub fn visible_strict(s: str) -> str { marked(s.replace("\r\n", "\n"), true) }
 
+/// A long run of blanks inside a line, as its count.
+priv fn counted(line: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let end = i
+        while end < line.len() && (line.byte(end) == ' ' || line.byte(end) == '\t') { end += 1 }
+        if end - i >= 16 {
+            out.push(line[done..i])
+            let n = end - i
+            out.push("⟨$n spaces⟩")
+            done = end
+        }
+        i = if end > i { end } else { i + 1 }
+    }
+    out.push(line[done..line.len()])
+    out
+}
+
+/// `visible_strict` for a value about to be approved: blanks that could push the rest of it out
+/// of sight are written as a count.
+pub fn written(s: str) -> str {
+    let lines = visible_strict(s).split("\n")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let end = i
+        while end < lines.len() && lines[end].trim().is_empty() { end += 1 }
+        if end - i >= 2 {
+            let n = end - i
+            out.push("⟨$n blank lines⟩")
+            i = end
+        } else {
+            out.push(counted(lines[i]))
+            i += 1
+        }
+    }
+    std.text.join(out, "\n")
+}
+
 /// Drops ANSI escape sequences from terminal output, and the CR of each CRLF. A CR on its own
 /// stays, for `visible` to show: a shell may read it as the end of a command.
 pub fn strip_ansi(s: str) -> str {
@@ -79,8 +120,9 @@ pub fn strip_ansi(s: str) -> str {
 }
 
 /// Splits `line` into monospace rows of at most `cols` columns, keeping the tone of each piece.
-/// shortcut: one column per character; measure wide (CJK, emoji) glyphs if users need them aligned.
-pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, mut rows: Vec<Vec<blocks.Piece>>) {
+/// `cells` says how many columns a character outside ASCII takes: a row counted short would be
+/// drawn cut with "…".
+pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, cells: str -> u64, mut rows: Vec<Vec<blocks.Piece>>) {
     let row: Vec<blocks.Piece> = []
     let col: u64 = 0
     let width = std.num.max<u64>(cols, 1)
@@ -90,7 +132,9 @@ pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, mut rows: Vec<Ve
         let len: u64 = 0
         let end = std.num.min<u64>(s.end, line.len())
         while at < end {
-            if col + len == width {
+            let n = char_at(line, at).1
+            let wide = if n == 1 { 1u64 } else { cells(line[at..at + n].clone()) }
+            if col + len + wide > width && col + len > 0 {
                 if len > 0 { row.push(blocks.Piece { col, len, text: line[start..at].clone(), tone: s.tone }) }
                 rows.push(move row)
                 row = []
@@ -98,8 +142,8 @@ pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, mut rows: Vec<Ve
                 len = 0
                 start = at
             }
-            at += char_at(line, at).1
-            len += 1
+            at += n
+            len += wide
         }
         if len > 0 {
             row.push(blocks.Piece { col, len, text: line[start..at].clone(), tone: s.tone })
@@ -111,6 +155,10 @@ pub fn mono_rows(line: str, spans: Vec<syntax.Span>, cols: u64, mut rows: Vec<Ve
 
 /// Highlighted and wrapped rows of `code`, at most `cap` source lines. Returns the hidden count.
 pub fn code_rows(code: str, lang: str, cols: u64, cap: u64) -> (Vec<Vec<blocks.Piece>>, u64) {
+    lexed_rows(code, lang, cols, cap, { _ => 1u64 })
+}
+
+priv fn lexed_rows(code: str, lang: str, cols: u64, cap: u64, cells: str -> u64) -> (Vec<Vec<blocks.Piece>>, u64) {
     let rows: Vec<Vec<blocks.Piece>> = []
     let lexer = syntax.start(lang)
     let spans: Vec<syntax.Span> = []
@@ -119,7 +167,7 @@ pub fn code_rows(code: str, lang: str, cols: u64, cap: u64) -> (Vec<Vec<blocks.P
     for i in 0..shown {
         let line = visible(lines[i].replace("\t", "    "))
         syntax.lex_line(mut lexer, line, mut spans)
-        mono_rows(line, spans, cols, mut rows)
+        mono_rows(line, spans, cols, cells, mut rows)
     }
     (move rows, lines.len() - shown)
 }
@@ -141,6 +189,12 @@ fn tone_color(p: blocks.Pal, t: syntax.Tone) -> ui.Color {
 
 fn mono_advance<Msg>(mut v: ui.View<Msg>, size: f32) -> f32 {
     v.measure_text("0000000000", font(size, ui.FACE_MONO)) / 10.0
+}
+
+/// Columns one character takes at `size`, from the glyph that will really be drawn.
+fn cells<Msg>(mut v: ui.View<Msg>, ch: str, adv: f32, size: f32) -> u64 {
+    if !(adv > 0.0) { return 2 }
+    std.num.max<u64>(1, (v.measure_text(ch, font(size, ui.FACE_MONO)) / adv + 0.9).to_u64())
 }
 
 fn columns(width: f32, adv: f32) -> u64 {
@@ -172,7 +226,7 @@ fn paint_rows<Msg>(mut v: ui.View<Msg>, p: blocks.Pal, rows: Vec<Vec<blocks.Piec
 /// A framed code block with a language header and a copy button.
 fn code_block(mut v: ui.View<blocks.Msg>, ix: u64, p: blocks.Pal, lang: str, code: str, width: f32) {
     let adv = mono_advance(mut v, MONO)
-    let (rows, hidden) = code_rows(code, lang, columns(width - 30.0, adv), 400)
+    let (rows, hidden) = lexed_rows(code, lang, columns(width - 30.0, adv), 400, { ch => cells(mut v, ch, adv, MONO) })
     let frame = framed(mut v, p.code_bg, p.border, 10.0)
     v.col_ix(ix, ui.Box { style: frame }) { mut v =>
         let head = boxed(mut v, p.code_bg, 0.0)
@@ -206,7 +260,7 @@ fn plain_area_copy(mut v: ui.View<blocks.Msg>, key: str, p: blocks.Pal, title: s
     for line in seen.split("\n") {
         let clean = line.replace("\t", "    ")
         let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: clean.len(), tone: .Plain }]
-        mono_rows(clean, spans, columns(width - 28.0, adv), mut rows)
+        mono_rows(clean, spans, columns(width - 28.0, adv), { ch => cells(mut v, ch, adv, 12.0) }, mut rows)
     }
     let bg = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.line), border_w: 1.0, radius: 10.0 })
     let top: f32 = if title.is_empty() { 10.0 } else { 28.0 }

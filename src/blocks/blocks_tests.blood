@@ -355,3 +355,13 @@ test "every block draws headless" {
     })
     assert message_rev(c, "m", m) != 0
 }
+
+test "code: a character that takes two columns breaks the row sooner, none is lost" {
+    let line = "ab漢字cd"
+    let rows: Vec<Vec<blocks.Piece>> = []
+    let spans: Vec<syntax.Span> = [syntax.Span { start: 0, end: line.len(), tone: .Plain }]
+    mono_rows(line, spans, 4, { _ => 2u64 }, mut rows)
+    assert rows.len() == 2
+    assert rows[0][0].text == "ab漢" && rows[1][0].text == "字cd"
+    assert written("a\n\n\nb") == "a\n⟨2 blank lines⟩\nb" && written("a\n\nb") == "a\n\nb"
+}

@@ -87,14 +87,6 @@ pub fn read_pairs(text: str, mut error: str) -> Option<Vec<contract.Pair>> {
     .Some(move out)
 }
 
-fn secret_name(name: str) -> bool {
-    let low = app.fold_text(name)
-    for word in ["key", "token", "secret", "passw", "auth", "cookie", "credential"] {
-        if low.contains(word) { return true }
-    }
-    false
-}
-
 /// `value` with every literal part hidden; `${NAME}` references stay, they are not secrets.
 pub fn mask(value: str) -> str {
     let out = ""
@@ -114,11 +106,6 @@ pub fn mask(value: str) -> str {
     out.trim()
 }
 
-/// A value of a project's definition as its card shows it: what would run stays readable.
-pub fn shown_value(name: str, value: str) -> str {
-    if secret_name(name) { app.mask(value) } else { value.clone() }
-}
-
 /// The command line or the address of a server.
 pub fn target_of(server: contract.Server) -> str {
     match server.link {
@@ -135,7 +122,8 @@ pub fn target_of(server: contract.Server) -> str {
 }
 
 fn quoted(word: str) -> str {
-    if word.is_empty() || word.contains(" ") { "\"$word\"" } else { word.clone() }
+    let spaced = word.is_empty() || word.contains(" ") || word.contains("\t") || word.contains("\n")
+    if spaced { "\"$word\"" } else { word.clone() }
 }
 
 /// The variables or headers of a server.

@@ -51,49 +51,67 @@ fn para(mut v: ui.View<app.Msg>, key: str, text: str, width: f32, color: ui.Colo
     }
 }
 
-fn code_box(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
-    let st = v.style(ui.Style { bg: .Some(t.field), border: .Some(t.border), border_w: 1.0, radius: 8.0 })
-    v.col(key, ui.Box { pad: ui.Insets.all(10.0), style: st }) { mut v =>
-        // Never cut: the user approves what is written here.
-        para(mut v, "t", text, width - 20.0, t.fg, 12.0, ui.FACE_MONO, 200)
-    }
+/// Past these, a project's definition is not drawn, and cannot be approved.
+const CARD_BYTES: u64 = 20_000
+const CARD_LINES: u64 = 400
+
+/// Whether the card can show every one of these values in full.
+fn showable(texts: Vec<str>) -> bool {
+    let bytes: u64 = 0
+    for text in texts { bytes += text.len() }
+    if bytes > CARD_BYTES { return false }
+    let lines: u64 = 0
+    for text in texts { lines += blocks.written(text).split("\n").len() }
+    lines <= CARD_LINES
 }
 
-/// Everything a project's server would run or contact, before anything of it does.
+/// A value of a definition as written: wrapped, hidden characters marked, never cut.
+fn verbatim(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, width: f32) {
+    v.scope(key, app.from_block) { mut c => blocks.verbatim(t.dark, mut c, key, text, width) }
+}
+
+/// Everything a project's server would run or contact, before anything of it does. The values are
+/// shown as `.mcp.json` writes them: they come from the repository, they are not the user's secrets.
 fn server_card(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, key: str, i: u64, width: f32) {
     let server = s.declared[i].server.clone()
     let print = s.declared[i].print.clone()
-    let inner = width - 28.0
+    let inner = width - 34.0
+    let local = server.link is .Stdio { .. }
+    let target = app.target_of(server)
+    let pairs = ""
+    for p in app.pairs_of(server) {
+        if !pairs.is_empty() { pairs.push("\n") }
+        pairs.push("${p.name}=${p.value}")
+    }
+    let whole = showable([server.name.clone(), target.clone(), pairs.clone()])
     let st = v.style(ui.Style {
         bg: .Some(t.popover), border: .Some(t.warn_border), border_w: 1.0, radius: 14.0
         shadow_blur: 20.0, shadow_dy: 5.0, shadow_alpha: if t.dark { 0.32 } else { 0.08 }
     })
     v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 8.0, pad: ui.Insets.all(16.0), style: st }) { mut v =>
         say(mut v, "h", "This project offers an MCP server", t.fg, 14.0, ui.FACE_SEMIBOLD)
-        para(mut v, "name", server.name, inner, t.fg, 14.0, ui.FACE_REGULAR, 3)
-        let local = server.link is .Stdio { .. }
-        say(mut v, "tl", if local { "Command" } else { "Address" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
-        code_box(t, mut v, "target", app.target_of(server), inner)
-        let pairs = app.pairs_of(server)
-        if !pairs.is_empty() {
-            let text = ""
-            for p in pairs {
-                if !text.is_empty() { text.push("\n") }
-                text.push("${p.name}=${app.shown_value(p.name, p.value)}")
+        if whole {
+            para(mut v, "name", blocks.visible_strict(server.name), inner, t.fg, 14.0, ui.FACE_REGULAR, std.u64.MAX)
+            say(mut v, "tl", if local { "Command" } else { "Address" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+            verbatim(t, mut v, "target", target, inner)
+            if !pairs.is_empty() {
+                say(mut v, "pl", if local { "Variables" } else { "Headers" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
+                verbatim(t, mut v, "pairs", pairs, inner)
             }
-            say(mut v, "pl", if local { "Variables" } else { "Headers" }, t.muted_fg, 12.0, ui.FACE_MEDIUM)
-            code_box(t, mut v, "pairs", text, inner)
+            let reads = servers.variables(server)
+            if !reads.is_empty() {
+                say(mut v, "rl", "Reads from your environment", t.muted_fg, 12.0, ui.FACE_MEDIUM)
+                verbatim(t, mut v, "reads", std.text.join(reads, ", "), inner)
+            }
+        } else {
+            para(mut v, "long", "This server's definition is too long to show in full, so it cannot be approved here. Read it in .mcp.json.", inner, t.destructive, 13.0, ui.FACE_REGULAR, std.u64.MAX)
         }
-        let reads = servers.variables(server)
-        if !reads.is_empty() {
-            para(mut v, "reads", "Reads from your environment: ${std.text.join(reads, ", ")}", inner, t.fg, 13.0, ui.FACE_REGULAR, 20)
-        }
-        para(mut v, "folder", "Folder: ${app.here(s)}", inner, t.muted_fg, 12.0, ui.FACE_REGULAR, 6)
+        para(mut v, "folder", "Folder: ${blocks.visible_strict(app.here(s))}", inner, t.muted_fg, 12.0, ui.FACE_REGULAR, std.u64.MAX)
         let warning = if local { "Approving runs this program on this PC, with your rights." } else { "Approving contacts this address and sends it the above." }
         para(mut v, "warn", warning, inner, t.warn_fg, 13.0, ui.FACE_REGULAR, 3)
         v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
             chip(t, mut v, "no", "Refuse", false, .Ext(.Refuse(print.clone())))
-            chip(t, mut v, "yes", "Approve", true, .Ext(.Approve(print.clone())))
+            if whole { chip(t, mut v, "yes", "Approve", true, .Ext(.Approve(print.clone()))) }
         }
     }
 }
@@ -168,7 +186,7 @@ fn server_form(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32)
                 let server = s.form.review[i].clone()
                 let text = "${server.name} : ${app.target_of(server)}"
                 for p in app.pairs_of(server) { text.push("\n${p.name}=${app.mask(p.value)}") }
-                code_box(t, mut v, "r$i", text, inner)
+                verbatim(t, mut v, "r$i", text, inner)
             }
         }
         if !s.form.error.is_empty() { para(mut v, "error", s.form.error, inner, t.destructive, 12.0, ui.FACE_REGULAR, 4) }

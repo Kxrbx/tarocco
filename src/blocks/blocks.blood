@@ -131,6 +131,12 @@ pub fn permission(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, ask: blocks.Ask) {
     }
 }
 
+/// A value nobody has approved yet, as it is: hidden characters marked, wrapped, never cut.
+pub fn verbatim(dark: bool, mut v: ui.View<blocks.Msg>, key: str, text: str, width: f32) {
+    let p = pal(dark)
+    plain_area(mut v, key, p, "", written(text), width, p.fg, false)
+}
+
 /// `diff` is a unified diff that may cover several files.
 pub fn diff_review(c: blocks.Ctx, mut v: ui.View<blocks.Msg>, id: str, diff: str) {
     let width = diff_width(v.width())

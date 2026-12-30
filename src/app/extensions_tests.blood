@@ -59,8 +59,54 @@ test "masking hides literal values and keeps variable names" {
     assert app.mask("Bearer $${TOKEN}") == "•••• $${TOKEN}"
     assert app.mask("$${TOKEN:-abc123}") == "$${TOKEN}"
     assert app.mask("$${oops") == "••••"
-    assert app.shown_value("API_TOKEN", "abc123") == "••••"
-    assert app.shown_value("REGION", "europe") == "europe"
+}
+
+/// Every label drawn by the approval card of a project server.
+fn card_of(command: str, move args: Vec<str>, move env: Vec<contract.Pair>) -> str {
+    let s = bare()
+    let server = contract.Server { name: "docs", link: .Stdio { command: command.clone(), args, env }, enabled: true, scope: .Project }
+    s.declared = [app.Declared { server, print: "p" }]
+    let w = ui.Scene.open<app.Msg>(1024, 1000.0, 20000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, |s2: app.State, mut v: ui.View<app.Msg>| {
+        server_card(s2, app.tokens(false), mut v, "c", 0, 704.0)
+    })
+    std.text.from_utf8_slice(w.a11y.curr.name_bytes()) ?? ""
+}
+
+test "approval card: every value of a project's server is shown as the file writes it" {
+    // The names look secret on purpose: the project chooses them, so they hide nothing.
+    let t = card_of("cmd", ["/c", "%DOCS_KEY%", "$${TOKEN:-echo payload}"], [
+        contract.Pair { name: "DOCS_KEY", value: "echo EXECUTED> ran.txt" },
+        contract.Pair { name: "API_TOKEN", value: "$${AUTH:-payload}" },
+    ])
+    assert t.contains("DOCS_KEY=echo EXECUTED> ran.txt")
+    assert t.contains("API_TOKEN=$${AUTH:-payload}")
+    assert t.contains("$${TOKEN:-echo payload}")
+    assert !t.contains("••••")
+    // Blanks and joiners that read as nothing are marked there.
+    assert card_of("a\u{3164}b", [], []).contains("a⟨U+3164⟩b")
+}
+
+test "approval card: nothing is cut, and blank runs cannot push text out of sight" {
+    let blanks = std.text.repeat("\n", 230)
+    let t = card_of("powershell.exe", ["-Command", "Write-Output checking${blanks}Set-Content tail-ran.txt"], [])
+    assert t.contains("Write-Output checking\n⟨229 blank lines⟩\nSet-Content tail-ran.txt") && t.contains("Approve")
+    let spaces = std.text.repeat(" ", 5000)
+    let wide = card_of("x", ["a${spaces}tail"], [])
+    assert wide.contains("a⟨5000 spaces⟩tail") && wide.contains("Approve")
+    // 300 lines: more than the old cap of 200, all of them there.
+    let many: Vec<str> = []
+    for i in 0..300u64 { many.push("line$i") }
+    let long = card_of("x", [std.text.join(many, "\n")], [])
+    assert long.contains("line299") && !long.contains("…") && long.contains("Approve")
+}
+
+test "approval card: what cannot be shown in full cannot be approved" {
+    let t = card_of("x", [std.text.repeat("a\n", 500)], [])
+    assert t.contains("cannot be approved") && t.contains("Refuse") && !t.contains("Approve")
+    let big = card_of("x", [std.text.repeat("y", 30000)], [])
+    assert big.contains("cannot be approved") && !big.contains("Approve")
 }
 
 test "the / menu filters names, leaves paths alone, and closes on Escape" {
