@@ -1,0 +1,184 @@
+// What the engines report, folded into the state.
+namespace app
+
+// ---- Engine events ------------------------------------------------------------------------
+
+fn reply(mut s: app.State, i: u64) -> u64 {
+    let n = s.threads[i].messages.len()
+    if n > 0 && s.threads[i].messages[n - 1].role == .Assistant { return n - 1 }
+    s.threads[i].messages.push(contract.Message { role: .Assistant, parts: [] })
+    n
+}
+
+fn append_chunk(mut s: app.State, i: u64, chunk: str, reasoning: bool) {
+    let m = reply(mut s, i)
+    let n = s.threads[i].messages[m].parts.len()
+    if n > 0 {
+        let last = s.threads[i].messages[m].parts.pop() ?? contract.Part.Text("")
+        match move last {
+            .Text(t) => if !reasoning {
+                let grown = t.clone()
+                grown.push(chunk)
+                s.threads[i].messages[m].parts.push(.Text(grown))
+                return
+            } else { s.threads[i].messages[m].parts.push(.Text(t.clone())) }
+            .Reasoning(t) => if reasoning {
+                let grown = t.clone()
+                grown.push(chunk)
+                s.threads[i].messages[m].parts.push(.Reasoning(grown))
+                return
+            } else { s.threads[i].messages[m].parts.push(.Reasoning(t.clone())) }
+            .Tool(c) => s.threads[i].messages[m].parts.push(.Tool(c.clone()))
+        }
+    }
+    if reasoning { s.threads[i].messages[m].parts.push(.Reasoning(chunk.clone())) }
+    else { s.threads[i].messages[m].parts.push(.Text(chunk.clone())) }
+}
+
+/// Rewrites the tool call `id` of thread `i`: state, and output and diff once it ended.
+fn set_tool(mut s: app.State, i: u64, id: str, state: contract.ToolState, output: str, diff: str) {
+    let count = s.threads[i].messages.len()
+    for back in 0..count {
+        // Newest first, and only that one: some servers reuse call ids from one turn to the next.
+        let m = count - 1 - back
+        for p in 0..s.threads[i].messages[m].parts.len() {
+            let found: Option<contract.ToolCall> = match s.threads[i].messages[m].parts[p] {
+                .Tool(c) => if c.id == id { .Some(c.clone()) } else { .None }
+                _ => .None
+            }
+            if move found is .Some(c) {
+                s.threads[i].messages[m].parts[p] = .Tool(contract.ToolCall {
+                    id: c.id.clone(), name: c.name.clone(), input: c.input.clone(), state
+                    output: if output.is_empty() { c.output.clone() } else { output.clone() }
+                    diff: if diff.is_empty() { c.diff.clone() } else { diff.clone() }
+                })
+                return
+            }
+        }
+    }
+}
+
+fn drop_asks(mut s: app.State, thread: str) {
+    let kept: Vec<app.Pending> = []
+    let all = std.mem.replace(mut s.asks, [])
+    for a in move all { if a.thread != thread { kept.push(move a) } }
+    s.asks = move kept
+}
+
+/// A call still shown as running or waiting will never report once its engine is gone.
+pub fn close_tools(mut s: app.State, i: u64) {
+    for m in 0..s.threads[i].messages.len() {
+        for p in 0..s.threads[i].messages[m].parts.len() {
+            let open: Option<contract.ToolCall> = match s.threads[i].messages[m].parts[p] {
+                .Tool(c) => if c.state is .Running || c.state is .Waiting { .Some(c.clone()) } else { .None }
+                _ => .None
+            }
+            if move open is .Some(c) {
+                s.threads[i].messages[m].parts[p] = .Tool(contract.ToolCall {
+                    id: c.id.clone(), name: c.name.clone(), input: c.input.clone(), state: .Failed
+                    output: "Interrupted before it returned a result.", diff: c.diff.clone()
+                })
+            }
+        }
+    }
+}
+
+/// Nothing of a finished or stopped turn stays pending: its cards go, its open calls are closed.
+fn end_turn(mut s: app.State, thread: str) {
+    drop_asks(mut s, thread)
+    if s.thread(thread) is .Some(i) { app.close_tools(mut s, i) }
+}
+
+/// What a permission card carries: the engine, the call and the request.
+fn card_key(a: app.Pending) -> str { "${a.engine}:${a.tool_id}:${a.request}" }
+
+/// Applies what the engine of `slot` sent to the thread that owns it.
+pub fn apply_event(mut s: app.State, slot: u64, move ev: contract.Event) -> Vec<app.Action> {
+    let out: Vec<app.Action> = []
+    let exited = match ev {
+        .TurnEnd { error } => error == app.EXITED
+        _ => false
+    }
+    if s.engines[slot].stale > 0 {
+        if exited {
+            s.engines[slot].stale -= 1
+            return out
+        }
+        // A turn ending without EXITED comes from the engine started in this slot since.
+        if ev is .TurnEnd { s.engines[slot].stale = 0 } else { return out }
+    }
+    let thread = s.engines[slot].thread.clone()
+    let .Some(i) = s.thread(thread) else { return out }
+    if exited {
+        if s.engines[slot].running && s.errors.lookup(thread) is .None {
+            s.errors.insert(thread.clone(), "The engine stopped. Send your message again to restart it.")
+        }
+        s.engines[slot].running = false
+        s.engines[slot].thread = ""
+        drop_status(mut s, thread.clone())
+        end_turn(mut s, thread.clone())
+        out.push(.SaveThread(thread))
+        return out
+    }
+    let streamed = ev is .Text(_) || ev is .Reasoning(_)
+    match move ev {
+        .Session(id) => s.threads[i].session = id.clone()
+        .Text(t) => append_chunk(mut s, i, t, false)
+        .Reasoning(t) => append_chunk(mut s, i, t, true)
+        .ToolStart(call) => {
+            let m = reply(mut s, i)
+            s.threads[i].messages[m].parts.push(.Tool(call.clone()))
+        }
+        .ToolEnd { id, ok, output, diff } => {
+            set_tool(mut s, i, id, if ok { .Done } else { .Failed }, output, diff)
+            // What an agent did to the files must survive a crash or a closed window.
+            out.push(.SaveThread(thread.clone()))
+            if !diff.is_empty() { out.push(.Diff(s.threads[i].cwd.clone())) }
+        }
+        .Ask { request, tool_id, tool, input, reason, target, outside, diff } => {
+            set_tool(mut s, i, tool_id, .Waiting, "", "")
+            s.asks.push(app.Pending {
+                thread: thread.clone(), request: request.clone(), tool_id: tool_id.clone()
+                tool: tool.clone(), input: input.clone(), reason: reason.clone()
+                target: target.clone(), outside, diff: diff.clone(), engine: s.engines[slot].born
+            })
+        }
+        .AskCancelled(request) => {
+            let all = std.mem.replace(mut s.asks, [])
+            for a in move all { if a.request != request || a.thread != thread { s.asks.push(move a) } }
+        }
+        .Usage { input, output, .. } => s.usage.insert(thread.clone(), input + output)
+        // For this thread only: an engine never changes what new threads start with.
+        .ModeChanged(mode) => {
+            s.threads[i].mode = mode
+            out.push(.SaveThread(thread.clone()))
+        }
+        .Server { name, state, tools, error } => {
+            let all = std.mem.replace(mut s.status, [])
+            for x in move all { if x.thread != thread || x.name != name { s.status.push(move x) } }
+            s.status.push(app.ServerStatus { thread: thread.clone(), name: name.clone(), state, tools, error: error.clone() })
+        }
+        .SignedOut(p) => {
+            if p == .Claude { s.claude = 2 }
+            s.errors.insert(thread.clone(), "You are not connected to ${contract.provider_label(p)}. Open settings to connect, then send your message again.")
+        }
+        .TurnEnd { error } => {
+            s.engines[slot].running = false
+            end_turn(mut s, thread.clone())
+            if !error.is_empty() && s.errors.lookup(thread) is .None {
+                // A full sentence from the engine already says what to do.
+                let said = if error.ends_with(".") { error.clone() } else { "$error. Check your connection and model, then send your message again." }
+                s.errors.insert(thread.clone(), "The response failed: $said")
+            }
+            out.push(.SaveThread(thread.clone()))
+            out.push(.Diff(s.threads[i].cwd.clone()))
+            if s.engines[slot].outdated { shutdown(mut s, slot, mut out) }
+        }
+    }
+    // A crash may cost the last few seconds of a reply, not the whole of it.
+    if streamed && s.now - s.engines[slot].saved_at >= app.SAVE_EVERY {
+        s.engines[slot].saved_at = s.now
+        out.push(.SaveThread(thread.clone()))
+    }
+    out
+}

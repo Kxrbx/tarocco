@@ -1,0 +1,160 @@
+// Draws our own text areas.
+namespace app
+
+// ---- Our own text areas -------------------------------------------------------------------
+
+/// Where the caret can stop in one drawn line, with the x of each stop.
+struct Stop { at: u64, x: f32 }
+
+fn stops(mut v: ui.View<app.Msg>, text: str, line: app.Line, f: ui.Font) -> Vec<Stop> {
+    let out: Vec<Stop> = [Stop { at: line.start, x: 0.0 }]
+    let at = line.start
+    while at < line.end {
+        at = ui.doc.boundary(text, at + 1, .After)
+        out.push(Stop { at, x: v.measure_text(text[line.start..at].clone(), f) })
+    }
+    out
+}
+
+fn nearest(line: Vec<Stop>, x: f32) -> u64 {
+    let best: u64 = 0
+    let dist: f32 = 1000000.0
+    for s in line {
+        let d = std.f32.abs(s.x - x)
+        if d < dist {
+            dist = d
+            best = s.at
+        }
+    }
+    best
+}
+
+fn x_of(line: Vec<Stop>, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for s in line { if s.at <= at { x = s.x } }
+    x
+}
+
+struct Layout {
+    lines: Vec<app.Line>
+    stops: Vec<Vec<Stop>>
+    first: u64
+    caret: u64
+    /// The `/` menu is open: it takes Up, Down and Tab.
+    menu: bool
+}
+
+fn input_reply(ev: ui.InputEvent, field: app.Field, l: Layout) -> ui.Reply<app.Msg> {
+    let cmd = ev.mods.cmd || ev.mods.ctrl
+    let shift = ev.mods.shift
+    let row = app.line_of(l.lines, l.caret)
+    let op: app.Op = match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            let below = std.num.max<f32>(0.0, (ev.y - 4.0) / LINE).to_u64()
+            let at = std.num.min<u64>(l.first + below, l.lines.len() - 1) - l.first
+            if clicks >= 3 { .SelectAll } else { .Place { at: nearest(l.stops[at], ev.x - 10.0), extend: shift } }
+        }
+        .Text { text } => .Insert(text.clone())
+        .Composing { text, .. } => .Compose(text.clone())
+        .Focus => .Focus(true)
+        .Blur => .Focus(false)
+        .Key { key, .. } => match key {
+            .Tab => if l.menu && !shift { return .Send(.Complete) } else { return .Pass }
+            .Enter => if shift { .Insert("\n") } else if cmd { return .Pass } else { .Submit }
+            .Space => if cmd { return .Pass } else { .Insert(" ") }
+            .Backspace => .Delete { forward: false, word: cmd }
+            .Delete => .Delete { forward: true, word: cmd }
+            .Left => .Step { right: false, word: cmd, extend: shift }
+            .Right => .Step { right: true, word: cmd, extend: shift }
+            .Home => .Place { at: l.lines[row].start, extend: shift }
+            .End => .Place { at: l.lines[row].end, extend: shift }
+            .Up | .Down => {
+                if l.menu { return .Send(.Arrow(key is .Down)) }
+                // Only the drawn lines have measured stops; elsewhere go to the line's start.
+                let to = if key is .Up { if row == 0 { 0 } else { row - 1 } } else { std.num.min<u64>(row + 1, l.lines.len() - 1) }
+                let x = if row >= l.first && row - l.first < l.stops.len() { x_of(l.stops[row - l.first], l.caret) } else { 0.0 }
+                let at = if to >= l.first && to - l.first < l.stops.len() { nearest(l.stops[to - l.first], x) } else { l.lines[to].start }
+                .Place { at, extend: shift }
+            }
+            .Char { ch } => {
+                if !cmd || ev.mods.opt || shift { return .Pass }
+                if ch == 'a' || ch == 'A' { .SelectAll }
+                else if ch == 'c' || ch == 'C' { .Copy }
+                else if ch == 'x' || ch == 'X' { .Cut }
+                else if ch == 'v' || ch == 'V' { .Paste }
+                else if ch == 'z' || ch == 'Z' { .Undo }
+                else { return .Pass }
+            }
+            _ => return .Pass
+        }
+        _ => return .Pass
+    }
+    .Send(.Input { field, op })
+}
+
+/// One run of text of a line, on a highlight when selected.
+fn run(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, text: str, selected: bool, f: ui.Font) {
+    if text.is_empty() { return }
+    let st = v.style(ui.Style { color: .Some(t.fg), font: f })
+    let w = v.measure_text(text, f)
+    if !selected { v.text_box(key, text, .Fixed { pt: w }, .Hug, st) }
+    else {
+        // `pkg/ui` paints no background behind text: the highlight is a box around the run.
+        let mark = filled(mut v, t.selection, 2.0)
+        v.row(key, ui.Box { w: .Fixed { pt: w }, style: mark }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Hug, st) }
+    }
+}
+
+/// An editable text area of up to `rows` lines, `width` wide.
+fn text_area(t: app.Tokens, mut v: ui.View<app.Msg>, key: str, e: app.Editor, field: app.Field, focused: bool, hint: str, width: f32, rows: u64, size: f32, menu: bool) {
+    let f = font(size, ui.FACE_REGULAR)
+    // A key is drawn as dots, its caret always at the end.
+    let secret = field is .ApiKey(_)
+    let shown = if secret { std.text.repeat("•", std.num.min<u64>(std.text.char_count(e.text), 40)) } else { e.text.clone() }
+    let caret = if secret { shown.len } else { e.caret }
+    let lines = app.wrap(shown, width - 24.0, { piece => v.measure_text(piece, f) })
+    let row = app.line_of(lines, caret)
+    let count = std.num.min<u64>(lines.len(), rows)
+    let first = if row >= count { row + 1 - count } else { 0 }
+    let drawn: Vec<Vec<Stop>> = []
+    for i in first..first + count { drawn.push(stops(mut v, shown, lines[i], f)) }
+    let lo = if secret { 0 } else { e.low() }
+    let hi = if secret { if e.caret != e.anchor { shown.len } else { 0 } } else { e.high() }
+    let height = std.num.max<f32>(40.0, count.to_f32() * LINE + 8.0)
+    let pad = (height - count.to_f32() * LINE) / 2.0
+    v.col(key, ui.Box { h: .Fixed { pt: height }, pad: ui.Insets.xy(10.0, pad) }) { mut v =>
+        v.describe_label(hint)
+        for i in first..first + count {
+            let line = lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                let cuts: Vec<u64> = [line.start]
+                for at in [lo, caret, hi] { if at > line.start && at < line.end { cuts.push(at) } }
+                cuts.push(line.end)
+                cuts.sort()
+                let caret_here = i == row && focused
+                let n: u64 = 0
+                for c in 0..cuts.len() {
+                    let at = cuts[c]
+                    if caret_here && at == caret && (c == 0 || cuts[c - 1] != at) {
+                        if !e.compose.is_empty() {
+                            let under = v.style(ui.Style { color: .Some(t.blue), font: f })
+                            v.text("ime", e.compose, under)
+                        }
+                        let bar = filled(mut v, t.fg, 0.0)
+                        v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: size + 4.0 }, style: bar })
+                    }
+                    if c + 1 < cuts.len() {
+                        run(t, mut v, "s$n", shown[at..cuts[c + 1]].clone(), focused && at >= lo && cuts[c + 1] <= hi, f)
+                        n += 1
+                    }
+                }
+                if shown.is_empty() && e.compose.is_empty() {
+                    say(mut v, "hint", hint, t.muted_fg, size, ui.FACE_REGULAR)
+                }
+            }
+        }
+    }
+    let layout = Layout { lines: move lines, stops: move drawn, first, caret, menu }
+    v.on_input { move ev => input_reply(ev, field, layout) }
+}
