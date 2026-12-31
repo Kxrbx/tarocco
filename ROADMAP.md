@@ -5,7 +5,7 @@
 - [x] Fix the defects found by the security review and the end-to-end test, then check again
 - [ ] Try each service with a real account
 - [x] Publish the source code
-- [ ] Mark invisible characters in the diff rows of a permission request
+- [x] Mark invisible characters in the diff rows of a permission request
 
 ## To do
 
