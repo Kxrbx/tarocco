@@ -270,6 +270,24 @@ fn after_turn(mut s: app.State, mut sh: ui.Window, mut scene: ui.Scene<app.Msg>)
         s.clip_in = .None
     }
     let id = app.thread_id()
+    let asked = app.unanswered(s)
+    let print = if asked.is_empty() { "" } else { s.declared[asked[0]].print.clone() }
+    let key = if print.is_empty() { "" } else { "${s.current}/$print" }
+    if key != s.card_seen {
+        s.card_seen = key
+        if !print.is_empty() {
+            let cid = app.card_id(s.current.clone(), print.clone())
+            if scene.rect_of(cid) is .Some(card) && scene.rect_of(id) is .Some(view) {
+                let y = scene.scroll_of(id)
+                if app.reveal_card(y, card.y, card.h, view.y, view.h) is .Some(target) {
+                    let _ = scene.eph.scroll_by(id, target - y, target, scene.now_ns)
+                    s.stick = false
+                    s.last_scroll = target
+                    redraw = true
+                }
+            }
+        }
+    }
     if scene.rect_of(id) is .Some(view) && scene.rect_of(app.thread_end_id()) is .Some(end) {
         let y = scene.scroll_of(id)
         let below = end.y + end.h + 16.0 - (view.y + view.h)

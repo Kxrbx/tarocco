@@ -687,3 +687,28 @@ test "the palette stays inside the smallest window" {
     assert app.palette_top(600.0, 14) + 63.0 + 14.0 * 32.0 <= 592.0
     assert app.palette_top(800.0, 14) == 144.0
 }
+
+test "the palette lists every open thread before typing and scrolls to the selection" {
+    let s = fresh()
+    for i in 0..20u64 { s.threads.push(thread("t$i", "Thread $i", "C:\\a\\alpha", 10)) }
+    s.threads.push(thread("old", "Old", "C:\\a\\alpha", 10))
+    s.threads[s.threads.len() - 1].archived = true
+    let list = app.commands(s)
+    let opened: u64 = 0
+    for c in list { if c.label.starts_with("Open: ") { opened += 1 } }
+    assert opened == 22
+    let max = app.palette_rows(600.0)
+    assert max >= 14 && app.palette_top(600.0, max) + 63.0 + max.to_f32() * 32.0 <= 592.0
+    let (first, last) = app.palette_window(0, list.len(), 600.0)
+    assert first == 0 && last == max && last - first <= list.len()
+    let (f2, l2) = app.palette_window(list.len() - 1, list.len(), 600.0)
+    assert l2 == list.len() && l2 - f2 == max && f2 > 0
+    let (a, b) = app.palette_window(0, 0, 600.0)
+    assert a == 0 && b == 0
+}
+
+test "a tall server card is scrolled to its title, not its end" {
+    assert app.reveal_card(0.0, 300.0, 900.0, 40.0, 400.0) == .Some(260.0)
+    assert app.reveal_card(120.0, 10.0, 900.0, 40.0, 400.0) == .Some(90.0)
+    assert app.reveal_card(0.0, 300.0, 380.0, 40.0, 400.0) is .None
+}

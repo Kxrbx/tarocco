@@ -14,6 +14,11 @@ pub fn thread_id() -> ui.Id { ui.key("app").child("main").child("content").child
 
 pub fn thread_end_id() -> ui.Id { app.thread_id().child("wrap").child("col").child("end") }
 
+/// The approval card of a project server, inside the open thread.
+pub fn card_id(thread: str, print: str) -> ui.Id {
+    app.thread_id().child("wrap").child("col").child("tail-$thread").child("declared-$print").child("card")
+}
+
 /// The title field of the thread being renamed.
 pub fn rename_id(thread: str) -> ui.Id {
     ui.key("app").child("main").child("side").child("list").child("groups").child("edit-$thread").child("name")
@@ -584,7 +589,7 @@ fn modes_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>) {
     }
 }
 
-fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32) {
+fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f32, height: f32) {
     v.col("head", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
         search_box(t, mut v, "q", "Type a command", s.palette, { move q => .B(.PaletteQuery(q)) })
         v.on_key(.Up, ui.Mods {}, .Arrow(false))
@@ -593,8 +598,9 @@ fn palette_panel(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, width: f3
     }
     hline(mut v, "line", t.hairline)
     let list = app.commands(s)
+    let (first, last) = app.palette_window(s.palette_ix, list.len(), height)
     v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
-        for i in 0..list.len() {
+        for i in first..last {
             let on = i == s.palette_ix
             let st = v.style(ui.Style {
                 radius: 10.0, hover_bg: .Some(t.hover), bg: if on { .Some(t.hover) } else { .None }
@@ -679,7 +685,10 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
     let dialog = !menu && p != .Palette
     let veil = v.style(ui.Style { overlay: true, bg: .Some(if menu { ui.Color.from_rgb(0x000000, 0.0) } else { ui.Color.from_rgb(0x000000, 0.35) }), fade_enter: dialog, fade_exit: dialog })
     let pad = if menu { ui.Insets { left, top: 0.0, right: 0.0, bottom: above } }
-        else if p == .Palette { ui.Insets { left: 0.0, top: palette_top(vp.h, app.commands(s).len()), right: 0.0, bottom: 0.0 } }
+        else if p == .Palette {
+            let total = app.commands(s).len()
+            ui.Insets { left: 0.0, top: palette_top(vp.h, std.num.min<u64>(total, app.palette_rows(vp.h))), right: 0.0, bottom: 0.0 }
+        }
         else { ui.Insets.zero() }
     v.col("veil", ui.Box {
         w: .Fill, h: .Fill, style: veil, pad
@@ -695,7 +704,7 @@ fn popup(s: app.State, t: app.Tokens, mut v: ui.View<app.Msg>, p: blocks.Popup) 
             match p {
                 .Models => models_panel(s, t, mut v)
                 .Modes => modes_panel(s, t, mut v)
-                .Palette => palette_panel(s, t, mut v, width)
+                .Palette => palette_panel(s, t, mut v, width, vp.h)
                 .Settings => settings_panel(s, t, mut v, width, vp.h)
                 // Before the first engine starts in a folder: its own settings can run things on this PC.
                 .Trust => confirm_panel(s, t, mut v, width, "Trust this project?", blocks.visible(s.trust),

@@ -113,6 +113,21 @@ test "approval card: nothing is cut, and blank runs cannot push text out of sigh
     assert long.contains("line299") && !long.contains("…") && long.contains("Approve")
 }
 
+test "approval card: a tall card keeps its title inside the smallest window" {
+    let s = bare()
+    let many: Vec<str> = []
+    for i in 0..200u64 { many.push("line$i") }
+    s.declared = [app.Declared {
+        server: contract.Server { name: "docs", link: .Stdio { command: "x", args: [std.text.join(many, "\n")], env: [] }, enabled: true, scope: .Project },
+        print: "p",
+    }]
+    let w = ui.Scene.open<app.Msg>(4096, 900.0, 600.0)
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText {}, app.view)
+    let .Some(card) = w.rect_of(app.card_id(s.current.clone(), "p")) else { assert false; return }
+    let .Some(view) = w.rect_of(app.thread_id()) else { assert false; return }
+    assert card.h > view.h
+}
+
 test "approval card: what cannot be shown in full cannot be approved" {
     let t = card_of("x", [std.text.repeat("a\n", 500)], [])
     assert t.contains("cannot be approved") && t.contains("Refuse") && !t.contains("Approve")

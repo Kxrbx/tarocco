@@ -834,6 +834,58 @@ test "engine: Stop and Shutdown end a tool-list reload that never answers" {
     }
 }
 
+test "engine: a message after a stopped reload goes on with the tools it had" {
+    provide { net.Http, std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("llm_reload_next")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root\\fake_mcp.ps1", HANGING_MCP)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let seen: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move seen)
+        let script: Vec<llm.Mock> = [answer("200 OK", "", events_of([says("ok"), stops()], true))]
+        let job = job_for("http://127.0.0.1:$port/v1", .OpenGateway)
+        job.servers = [contract.Server {
+            name: "srv",
+            link: .Stdio { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "$root\\fake_mcp.ps1"], env: [] },
+            enabled: true,
+            scope: .User,
+        }]
+        let cmds: std.sync.Channel<contract.Command> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move cmds)
+        let events: std.sync.Channel<contract.Event> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let log = ""
+        let ms: u64 = 0
+        let requests: Vec<str> = []
+        scope {
+            let server = fork { try { serve(listener, script, seen)? } catch { _ => {} } }
+            let engine = fork { run(job, cmds, events) }
+            cmds.send(.Send("hello"))
+            for _ in 0..1000u64 {
+                if try { std.sys.Fs.exists("$root\\reloading.txt")? } catch { _ => false } { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            cmds.send(.Interrupt)
+            log = turn_log(events)
+            let pressed = std.sys.Clock.now()
+            cmds.send(.Send("again"))
+            log.push(turn_log(events))
+            ms = (std.sys.Clock.now() - pressed) / 1_000_000
+            cmds.send(.Shutdown)
+            let _ = std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.cancel(move server)
+        }
+        while seen.try_recv() is .Ok(text) { requests.push(text) }
+        assert ms < 10_000
+        assert log == "[ready srv:1][turn:][text:ok][turn:]"
+        assert requests.len() == 1
+        assert requests[0].contains("mcp__srv__echo")
+    }
+}
+
 test "providers: bases, headers, slugs and Gemini model list" {
     assert provider_base(.OpenAI, "") == "https://api.openai.com/v1"
     assert provider_base(.Gemini, "") == "https://generativelanguage.googleapis.com/v1beta/openai"

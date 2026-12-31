@@ -159,6 +159,11 @@ pub fn follows(stick: bool, y: f32, last: f32, below: f32) -> bool {
     if below <= 4.0 { true } else if y < last - 1.0 { false } else { stick }
 }
 
+/// Where to scroll so that a tall server card shows its title: the card's top, not its end.
+pub fn reveal_card(y: f32, card_y: f32, card_h: f32, view_y: f32, view_h: f32) -> Option<f32> {
+    if card_h > view_h { .Some(y + card_y - view_y) } else { .None }
+}
+
 /// Shows `text` for about a second and a half.
 fn flash(mut s: app.State, text: str) {
     s.notice = text.clone()

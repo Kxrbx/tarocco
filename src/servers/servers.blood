@@ -705,10 +705,12 @@ pub fn events(mut hub: servers.Hub, stopped: () -> bool) -> Vec<contract.Event> 
         if hub.conns[i].stale && !stopped() {
             hub.conns[i].stale = false
             let why = list_tools(mut hub, i, hub.limits.list_ms, stopped)
-            // The user's Stop is no fault of the server: it keeps the tools it had.
-            if stopped() { hub.conns[i].stale = true }
-            else if why == "" { notice(mut hub, i) }
-            else { drop_server(mut hub, i, why) }
+            // The user's Stop abandons this reload for good: the server keeps the tools it had
+            // and the next message does not wait on the same silent list again.
+            if !stopped() {
+                if why == "" { notice(mut hub, i) }
+                else { drop_server(mut hub, i, why) }
+            }
         }
     }
     let out = hub.notices.clone()
